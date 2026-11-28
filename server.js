@@ -3152,9 +3152,9 @@ function selectPriorityXtreamSources(sources = XTREAM_SOURCES) {
 
 const ANIME_PROVIDER_SEARCH_PRIORITY_IDS = Object.freeze([
   'animy', 'animesfhd', 'animeshd', 'otakulogia', 'animescloud', 'animesdrive',
-  'animezey', 'animefire', 'animeq', 'animesdigital', 'animesonlineblue',
-  'animesonlinecloud', 'oxeanimes', 'superanimes', 'topanimes', 'anibunker',
-  'anizone', 'anizero', 'anitube', 'uniquestream'
+  'anizone', 'topanimes', 'animeq', 'animesdigital', 'animesonlineblue',
+  'animesonlinecloud', 'oxeanimes', 'superanimes', 'anibunker', 'anizero',
+  'anitube', 'uniquestream'
 ]);
 
 function isAnimeMetadata(result = {}) {
@@ -3209,7 +3209,9 @@ function selectAnimeProviderTasks(tasks = []) {
 }
 
 function selectAnimeSearchProviderTasks(tasks = []) {
-  const selected = [...selectPriorityProviderTasks(tasks), ...selectAnimeProviderTasks(tasks)];
+  // Anime usa somente adapters especializados. Não misturar providers gerais:
+  // além de trazer fontes indevidas, isso pode mascarar falhas da API de anime.
+  const selected = selectAnimeProviderTasks(tasks);
   const seen = new Set();
   return selected.filter((task) => {
     if (seen.has(task)) return false;
@@ -3801,8 +3803,8 @@ function hostedApiSignal(parentSignal, timeoutMs) {
 async function searchHostedProviders({ tmdbId, mediaType, season, episode, providerIds, signal, timeoutMs }) {
   const ids = [...new Set((Array.isArray(providerIds) ? providerIds : []).map((id) => String(id).toLowerCase()).filter(Boolean))];
   if (!ids.length || signal?.aborted) return { streams: [], requestedBatches: 0, successfulBatches: 0, failedBatches: [] };
-  // A API hospedada aceita até oito IDs por pedido. Os lotes são sequenciais
-  // para evitar rajadas concorrentes e reduzir 429/carga no serviço.
+  // A API hospedada aceita até oito IDs. A limitação de processos simultâneos
+  // fica no serviço, que executa no máximo quatro workers por vez.
   const batches = [];
   for (let index = 0; index < ids.length; index += 8) batches.push(ids.slice(index, index + 8));
   const startedAt = Date.now();
@@ -8255,8 +8257,8 @@ builder.defineStreamHandler(
         const allProviderTasks = result
           ? buildProviderSourceTasks({ type, imdbId: id, tmdbResult: result, idMatch })
           : [];
-        // Para anime, mantém providers gerais prioritários e acrescenta os 15 adapters
-        // especializados; Xtream fica fora dessa busca. Demais títulos seguem a regra normal.
+        // Para anime, usa somente adapters especializados; Xtream fica fora dessa busca.
+        // Demais títulos seguem a regra normal de providers e Xtream em paralelo.
         const sourcePlan = buildImdbSourcePlan({ result, providerTasks: allProviderTasks, xtreamSources: XTREAM_SOURCES });
         const providerPriorityTasks = sourcePlan.providerTasks;
         const providerFallbackTasks = providerPriorityTasks;
