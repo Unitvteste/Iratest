@@ -22,7 +22,9 @@
     "iracematv_channel_",
     "iracematv_event_",
     "iracematv_embedtv_channel_",
-    "iracematv_embedtv_event_"
+    "iracematv_embedtv_event_",
+    "iracematv_guirepo_channel_",
+    "iracematv_guirepo_event_"
   ],
   "catalogs": [
     {
@@ -314,6 +316,35 @@
           "isRequired": false
         }
       ]
+    },
+    {
+      "type": "tv",
+      "id": "iracematv_guirepo",
+      "name": "IracemaTV • TV 2",
+      "extra": [
+        { "name": "search", "isRequired": false },
+        {
+          "name": "genre",
+          "isRequired": false,
+          "options": [
+            "Esportes",
+            "TV Aberta",
+            "Filmes e Séries",
+            "Infantil",
+            "Notícias",
+            "Documentários",
+            "Variedades",
+            "Religiosos",
+            "Músicas"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "tv",
+      "id": "iracematv_guirepo_events",
+      "name": "IracemaTV • Jogos ao Vivo",
+      "extra": [{ "name": "search", "isRequired": false }]
     },
     {
       "type": "movie",

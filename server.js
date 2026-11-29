@@ -559,6 +559,10 @@ const EMBEDTV_CHANNEL_CATALOG_ID = 'iracematv_embedtv';
 const EMBEDTV_EVENTS_CATALOG_ID = 'iracematv_agenda';
 const EMBEDTV_CHANNEL_PREFIX = 'iracematv_embedtv_channel_';
 const EMBEDTV_EVENT_PREFIX = 'iracematv_embedtv_event_';
+const GUIREPO_CHANNEL_CATALOG_ID = 'iracematv_guirepo';
+const GUIREPO_EVENTS_CATALOG_ID = 'iracematv_guirepo_events';
+const GUIREPO_CHANNEL_PREFIX = 'iracematv_guirepo_channel_';
+const GUIREPO_EVENT_PREFIX = 'iracematv_guirepo_event_';
 const CHANNEL_PREFIX = 'iracematv_channel_';
 const EVENT_PREFIX = 'iracematv_event_';
 const DEFAULT_UA = 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
@@ -589,7 +593,8 @@ const cache = {
   resolving: new Map(),
   errors: { channels: null, events: null, embedCanais: null },
   embedCanais: { at: 0, data: null },
-  embedTv: { channels: { at: 0, data: null }, events: { at: 0, data: null }, epg: { at: 0, data: null } }
+  embedTv: { channels: { at: 0, data: null }, events: { at: 0, data: null }, epg: { at: 0, data: null } },
+  guirepo: { channels: { at: 0, data: null }, events: { at: 0, data: null } }
 };
 
 const verifiedStreams = {
@@ -626,6 +631,19 @@ function embedTvChannelId(channel) {
 }
 function embedTvEventId(event) {
   return EMBEDTV_EVENT_PREFIX + slug(event.id || event.slug || event.title || event.name);
+}
+function guirepoChannelId(channel) {
+  return GUIREPO_CHANNEL_PREFIX + slug(channel.__guirepoId || channel.id || channel.slug || channel.name || channel.title);
+}
+function guirepoEventId(event) {
+  return GUIREPO_EVENT_PREFIX + slug(event.__guirepoId || event.id || event.slug || event.title || event.name);
+}
+function guirepoCategoryName(channel) {
+  const values = [channel?.category, channel?.categoryName, channel?.category_name,
+    ...(Array.isArray(channel?.categoryNames) ? channel.categoryNames : []),
+    ...(Array.isArray(channel?.categories) ? channel.categories : [])]
+    .map((value) => String(value || '').trim()).filter(Boolean);
+  return values[0] || 'Variedades';
 }
 
 function isDirectM3u8(value) {
@@ -1208,17 +1226,86 @@ function addGloboAlternates(channel) {
   return { ...channel, embeds: [...alternates, ...embeds] };
 }
 
+async function getGuiRepoChannels(force = false) {
+  const cached = cache.guirepo.channels;
+  if (!force && cached.data && Date.now() - cached.at < API_CACHE_MS) return cached.data;
+  const payload = await fetchJson('/channels?source=guirepo&limit=500');
+  const items = toArrayPayload(payload) || [];
+  const channels = items.filter((item) => item && item.id).map((item) => ({
+    ...item,
+    __guirepo: true,
+    __guirepoId: String(item.id),
+    source: 'guirepo',
+    source_name: 'TV 2',
+    image: item.image || item.logo_url || item.logo || '',
+    logo_url: item.logo_url || item.image || item.logo || '',
+    category: guirepoCategoryName(item),
+    categoryName: guirepoCategoryName(item),
+    categoryNames: Array.isArray(item.categoryNames) ? item.categoryNames : (Array.isArray(item.categories) ? item.categories : [guirepoCategoryName(item)])
+  }));
+  cache.guirepo.channels = { at: Date.now(), data: channels };
+  sourceLog('guirepo-channel-catalog', { count: channels.length });
+  return channels;
+}
+
+async function getGuiRepoEvents(force = false) {
+  const cached = cache.guirepo.events;
+  if (!force && cached.data && Date.now() - cached.at < API_CACHE_MS) return cached.data;
+  const payload = await fetchJson('/sports?source=guirepo');
+  const items = toArrayPayload(payload) || [];
+  const events = items.filter((item) => item && item.id).map((item) => ({
+    ...item,
+    __guirepo: true,
+    __guirepoId: String(item.id),
+    source: 'guirepo',
+    source_name: 'Jogos ao Vivo'
+  }));
+  cache.guirepo.events = { at: Date.now(), data: events };
+  sourceLog('guirepo-event-catalog', { count: events.length });
+  return events;
+}
+
+async function getGuiRepoStreams(item, event = false) {
+  const rawId = item?.__guirepoId || item?.id;
+  if (!rawId) return { streams: [] };
+  const route = event ? 'sports' : 'channels';
+  const payload = await fetchJson(`/${route}/${encodeURIComponent(String(rawId))}/streams`);
+  const values = toArrayPayload(payload) || [];
+  const streams = values.filter((value) => value && (value.url || value.stream_url || value.hls_url)).map((value, index) => {
+    const url = value.url || value.stream_url || value.hls_url;
+    const referer = value.referer || value.referrer || '';
+    const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, video/*, */*', ...(value.headers && typeof value.headers === 'object' ? value.headers : {}) };
+    if (referer) request.Referer = referer;
+    const origin = originOf(referer);
+    if (origin) request.Origin = origin;
+    return {
+      name: `📡 ${event ? 'Jogos ao Vivo' : 'TV 2'}${value.label ? ` • ${value.label}` : ''}${index ? ` ${index + 1}` : ''}`,
+      title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'TV 2')}`, `Provedor • ${value.source || item.source_name || (event ? 'Jogos ao Vivo' : 'TV 2')}`, 'Ao vivo'].join('\n'),
+      url,
+      ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
+      behaviorHints: { notWebReady: true, ...(Object.keys(request).length > 2 ? { proxyHeaders: { request } } : {}) }
+    };
+  });
+  sourceLog('guirepo-streams', { id: rawId, event, count: streams.length });
+  return { streams };
+}
+
 async function getChannels(force = false) {
   if (!force && cache.channels.data && Date.now() - cache.channels.at < API_CACHE_MS) return cache.channels.data;
-  const [liveResult, embedResult] = await Promise.all([
+  const [liveResult, embedResult, guirepoResult] = await Promise.all([
     fetchLiveItemsPrimaryThenLocal('/channels?source=live&limit=500', '/channels', 'rei-live-channels'),
     getEmbedTvChannels().then((items) => ({ items, errors: [] })).catch((error) => {
       sourceLog('embedtv-channel-catalog-error', { message: String(error.message || error).slice(0, 120) });
       return { items: [], errors: ['primary', 'local'] };
+    }),
+    getGuiRepoChannels().then((items) => ({ items, errors: [] })).catch((error) => {
+      sourceLog('guirepo-channel-catalog-error', { message: String(error.message || error).slice(0, 120) });
+      return { items: [], errors: ['guirepo'] };
     })
   ]);
   const data = Array.isArray(embedResult.items) ? embedResult.items : [];
   const liveData = Array.isArray(liveResult.items) ? liveResult.items : [];
+  const guirepoData = Array.isArray(guirepoResult.items) ? guirepoResult.items : [];
   if (!data.length && !liveData.length && liveResult.errors.length && embedResult.errors.length) {
     throw new Error('API principal e upstream local de canais indisponíveis');
   }
@@ -1230,7 +1317,7 @@ async function getChannels(force = false) {
   const enriched = data.map((channel) => normalizeChannel(channel, channel.source || 'embedtv'));
   const liveChannels = liveData.map((channel) => normalizeChannel(channel, 'live-tv'));
   const byChannelKey = new Map();
-  for (const channel of [...enriched, ...liveChannels]) {
+  for (const channel of [...enriched, ...liveChannels, ...guirepoData]) {
     const key = embedCanaisKey(channel.id || channel.name || channel.title);
     const previous = byChannelKey.get(key);
     if (!previous) { byChannelKey.set(key, channel); continue; }
@@ -1294,13 +1381,22 @@ async function getEvents(force = false, status = null) {
     return (await getEvents(force)).filter((event) => eventStatus(event) === status);
   }
   if (!force && cache.events.data && Date.now() - cache.events.at < API_CACHE_MS) return cache.events.data;
-  const result = await fetchLiveItemsPrimaryThenLocal('/sports', '/sports', 'rei-events');
+  const [result, guirepoResult] = await Promise.all([
+    fetchLiveItemsPrimaryThenLocal('/sports', '/sports', 'rei-events'),
+    getGuiRepoEvents().then((items) => ({ items, errors: [] })).catch((error) => {
+      sourceLog('guirepo-event-catalog-error', { message: String(error.message || error).slice(0, 120) });
+      return { items: [], errors: ['guirepo'] };
+    })
+  ]);
   if (!result.items.length && result.errors.length && cache.events.data?.length) {
     cache.errors.events = 'API principal e upstream local indisponíveis; exibindo cache anterior';
     sourceLog('rei-events-stale-cache', { count: cache.events.data.length });
     return cache.events.data;
   }
-  const data = result.items.map((event) => ({ ...event, source_name: event.source_name || 'Rei dos Canais' }));
+  const data = [
+    ...result.items.map((event) => ({ ...event, source_name: event.source_name || 'Rei dos Canais' })),
+    ...guirepoResult.items
+  ];
   cache.events = { at: Date.now(), data };
   cache.errors.events = result.errors.length && !data.length ? 'API principal e upstream local indisponíveis' : null;
   return data;
@@ -1328,7 +1424,7 @@ function channelMeta(channel) {
   const poster = channel.logo_url || channel.logo || channel.poster || channel.image || undefined;
   const description = ['IracemaTV', `Canal • ${name}`, current ? `Agora • ${current}` : '', next ? `Próximo • ${next}` : '', channel.description || ''].filter(Boolean).join('\n');
   return {
-    id: channelId(channel), type: 'tv', name,
+    id: channel.__guirepo ? guirepoChannelId(channel) : channelId(channel), type: 'tv', name,
     ...(poster ? { poster } : {}), posterShape: 'square',
     ...(poster ? { background: poster } : {}),
     description: description || `${name} • ${category}`,
@@ -1343,7 +1439,7 @@ function eventMeta(event, forcedStatus = eventStatus(event)) {
   const poster = event.poster || event.image || event.event_logo || undefined;
   const date = event.start_time || event.starts_at || event.start_at || event.scheduled_at || event.kickoff || event.date_time || event.startDate || event.start || event.date || '';
   return {
-    id: eventId(event), type: 'tv', name: title,
+    id: event.__guirepo ? guirepoEventId(event) : eventId(event), type: 'tv', name: title,
     ...(poster ? { poster, background: poster } : {}), posterShape: 'poster',
     description: [event.description, event.competition, teams, date, `Provedor • ${event.source_name || 'Rei dos Canais'}`].filter(Boolean).join('\n') || title,
     genres: ['Eventos', category],
@@ -1352,7 +1448,7 @@ function eventMeta(event, forcedStatus = eventStatus(event)) {
 }
 
 function handlesCatalog(id) {
-  return [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID].includes(String(id));
+  return [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID].includes(String(id));
 }
 
 async function catalog(type, id, extra = {}) {
@@ -1379,6 +1475,20 @@ async function catalog(type, id, extra = {}) {
     });
     const skip = Math.max(0, Number(extra.skip) || 0);
     return { metas: metas.slice(skip, skip + 100) };
+  }
+  if (id === GUIREPO_CHANNEL_CATALOG_ID) {
+    const channels = await getGuiRepoChannels();
+    const metas = channels.filter((channel) => normalizeText(`${channel.name} ${channel.id} ${channel.category}`).includes(search))
+      .filter((channel) => !extra.genre || normalizeText(channel.category).includes(normalizeText(extra.genre)))
+      .map(channelMeta);
+    const offset = Math.max(0, Number(extra.skip) || 0);
+    return { metas: metas.slice(offset, offset + 500) };
+  }
+  if (id === GUIREPO_EVENTS_CATALOG_ID) {
+    const events = await getGuiRepoEvents();
+    const metas = events.filter((event) => normalizeText(`${event.title} ${event.name} ${event.league?.name || ''}`).includes(search)).map((event) => eventMeta(event));
+    const offset = Math.max(0, Number(extra.skip) || 0);
+    return { metas: metas.slice(offset, offset + 100) };
   }
   const genre = String(extra.genre || '').trim();
   const skip = Math.max(0, Number(extra.skip) || 0);
@@ -1416,6 +1526,12 @@ async function getItem(type, id) {
   if (String(id).startsWith(EMBEDTV_EVENT_PREFIX)) {
     return (await getEmbedTvEvents()).find((item) => embedTvEventId(item) === id) || null;
   }
+  if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX)) {
+    return (await getGuiRepoChannels()).find((item) => guirepoChannelId(item) === id) || null;
+  }
+  if (String(id).startsWith(GUIREPO_EVENT_PREFIX)) {
+    return (await getGuiRepoEvents()).find((item) => guirepoEventId(item) === id) || null;
+  }
   if (String(id).startsWith(CHANNEL_PREFIX)) {
     return (await safeChannels()).find((item) => channelId(item) === id) || null;
   }
@@ -1430,6 +1546,8 @@ async function meta(type, id) {
   if (!item) return null;
   if (String(id).startsWith(EMBEDTV_EVENT_PREFIX)) return embedTvEventMeta(item);
   if (String(id).startsWith(EMBEDTV_CHANNEL_PREFIX)) return embedTvChannelMeta(item, await getEmbedTvEpg().catch(() => new Map()));
+  if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX)) return channelMeta(item);
+  if (String(id).startsWith(GUIREPO_EVENT_PREFIX)) return eventMeta(item);
   return String(id).startsWith(EVENT_PREFIX) ? eventMeta(item) : channelMeta(item);
 }
 
@@ -1921,6 +2039,9 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
     if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-item-missing', { id, type });
     return { streams: [] };
   }
+  if (String(id).startsWith(GUIREPO_CHANNEL_PREFIX) || String(id).startsWith(GUIREPO_EVENT_PREFIX)) {
+    return getGuiRepoStreams(item, String(id).startsWith(GUIREPO_EVENT_PREFIX));
+  }
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-item-loaded', { id, type, title: item.title || item.name || '', source: item.source_name || '' });
   const key = String(item.id || item.slug || item.name || item.title || '');
   const isReiItem = String(id).startsWith(CHANNEL_PREFIX) || String(id).startsWith(EVENT_PREFIX);
@@ -2246,7 +2367,12 @@ async function health() {
   }
   return {
     api: API_BASE,
-    catalogs: [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID],
+    catalogs: [CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, GUIREPO_CHANNEL_CATALOG_ID, GUIREPO_EVENTS_CATALOG_ID],
+    guirepo: {
+      channelCount: cache.guirepo.channels.data?.length || 0,
+      eventCount: cache.guirepo.events.data?.length || 0,
+      error: cache.guirepo.channels.data || cache.guirepo.events.data ? null : 'Ainda não consultado ou indisponível'
+    },
     channelCount: channels.length,
     allEventCount: events.length,
     liveEventCount: live.length,
@@ -2262,7 +2388,7 @@ async function health() {
 }
   return {
   CHANNEL_CATALOG_ID, LIVE_EVENTS_CATALOG_ID, UPCOMING_EVENTS_CATALOG_ID, ALL_EVENTS_CATALOG_ID, EMBEDTV_CHANNEL_CATALOG_ID, EMBEDTV_EVENTS_CATALOG_ID,
-  CHANNEL_PREFIX, EVENT_PREFIX, EMBEDTV_CHANNEL_PREFIX, EMBEDTV_EVENT_PREFIX, handlesCatalog, catalog, meta, streams, health,
+  CHANNEL_PREFIX, EVENT_PREFIX, EMBEDTV_CHANNEL_PREFIX, EMBEDTV_EVENT_PREFIX, GUIREPO_CHANNEL_PREFIX, GUIREPO_EVENT_PREFIX, handlesCatalog, catalog, meta, streams, health,
   _test: { embedTvApiBase: EMBEDTV_API_BASE, embedTvFallbackBase: EMBEDTV_FALLBACK_BASE, embedTvApiTimeoutMs: EMBEDTV_API_TIMEOUT_MS, embedCanaisTimeoutMs: EMBED_CANAIS_TIMEOUT_MS, pageTimeoutMs: PAGE_TIMEOUT_MS, captureTimeoutMs: CAPTURE_TIMEOUT_MS, eventCaptureTimeoutMs: EVENT_CAPTURE_TIMEOUT_MS, normalizeText, slug, channelId, eventId, eventStatus, isDirectM3u8, isEmbedTvHlsSourceUrl, isDirectPlaybackUrl, embedTvLocalDirectUrlFor, embedTvMainCatalogJsonFallback, youtubeVideoId, safePageUrl, originOf, toArrayPayload, extractM3u8Urls, extractReiM3u8Urls, extractPageLinks, isPublicIp, streamCandidates, captureCandidatePlayback, captureAllPlaybackOptions, eventPlayerPageStreams, reiProxyUrl, addGloboAlternates, getChannels, getEvents, getEmbedCanaisChannels, getEmbedTvChannels, getEmbedTvEvents, getEmbedTvEpg, captureGloboPlaybackOptions, GLOBO_FALLBACK_CHANNELS }
 };
 })();
@@ -3883,6 +4009,7 @@ async function searchHostedProviders({ tmdbId, mediaType, season, episode, provi
     streams: [...new Map(streams.map((stream) => [stream.url, stream])).values()],
     requestedBatches: batches.length,
     completedBatches: batchResults.length,
+    consultedProviderIds: batchResults.flatMap((result) => result.batch || []),
     unattemptedBatches: unattemptedBatches.length,
     unattemptedProviderIds: unattemptedBatches.flat(),
     successfulBatches: batchResults.filter((result) => !result.error).length,
@@ -3961,10 +4088,15 @@ async function _getDirectProviderApiStreams(type, imdbId, tmdbResult, idMatch, s
     hostedApiSummary = {
       requestedBatches,
       completedBatches: Number(hostedResult?.completedBatches) || 0,
+      priorityProviderIds: priority,
+      consultedProviderIds: Array.isArray(hostedResult?.consultedProviderIds) ? hostedResult.consultedProviderIds : [],
+      unattemptedProviderIds: Array.isArray(hostedResult?.unattemptedProviderIds) ? hostedResult.unattemptedProviderIds : [],
       unattemptedBatches,
       successfulBatches: Number(hostedResult?.successfulBatches) || 0,
       failedBatches: failedBatches.length,
+      failedBatchDetails: failedBatches,
       failedProviderResults: Array.isArray(hostedResult?.failedProviderResults) ? hostedResult.failedProviderResults : [],
+      validStreamProviders: [...new Set(remoteStreams.map((stream) => String(stream?.provider || stream?.sourceName || '').trim()).filter(Boolean))],
       partial: Boolean(hostedResult?.partial),
       streams: remoteStreams.length
     };
@@ -4309,31 +4441,44 @@ function formatSourceStatusSummary(label, sources, options = {}) {
   const count = (row) => Number(row[countKey]) || 0;
   const unit = options.unit || 'streams';
   const name = (row) => String(row[nameKey] || row.source || row.sourceName || row.sourceId || row.id || 'fonte sem nome');
-  const lines = [`[FONTES/${label}] consultadas ${queried.length}/${rows.length} | mídia ${ok.length} | vazias ${empty.length} | parciais ${partial.length} | erros ${errors.length} | timeouts ${timeouts.length} | abortadas ${aborted.length} | adiadas ${skipped.length} | não iniciadas ${notStarted.length}`];
+  const priority = (row, fallback) => Number.isInteger(row.priorityIndex) ? row.priorityIndex + 1 : fallback + 1;
+  const elapsed = (row) => `${(Math.max(0, Number(row.elapsedMs) || 0) / 1000).toFixed(1)}s`;
+  const reason = (row, fallback = '') => String(row.reason || row.error || fallback).replace(/\s+/g, ' ').slice(0, 120);
+  const formatRow = (row, fallback, detail) => `#${String(priority(row, fallback)).padStart(2, '0')} ${name(row)} | ${detail} | ${elapsed(row)}`;
+  const validStreamCount = [...ok, ...partial].reduce((total, row) => total + count(row), 0);
+  const lines = [`[FONTES/${label}] consultadas ${queried.length}/${rows.length} | streams válidos=${validStreamCount} | OK=${ok.length} | vazias=${empty.length} | parciais=${partial.length} | erros=${errors.length} | timeouts=${timeouts.length} | abortadas=${aborted.length} | adiadas=${skipped.length} | não iniciadas=${notStarted.length}`];
   const statusLabels = { ok: 'OK', empty: 'VAZIA', partial: 'PARCIAL', error: 'ERRO', timeout: 'TIMEOUT', aborted: 'ABORTADA' };
-  const ordered = queried.filter((row) => row.status !== 'empty').slice()
-    .sort((a, b) => (Number(a.priorityIndex) || 0) - (Number(b.priorityIndex) || 0));
-  for (let index = 0; index < ordered.length; index += 1) {
-    const row = ordered[index];
-    const priorityIndex = Number.isInteger(row.priorityIndex) ? row.priorityIndex : index;
-    const elapsed = `${(Math.max(0, Number(row.elapsedMs) || 0) / 1000).toFixed(1)}s`;
-    const itemCount = count(row);
-    const detail = ['ok', 'partial'].includes(row.status) ? ` | ${itemCount} ${unit}` : '';
-    const reason = row.reason ? ` | ${String(row.reason).replace(/\s+/g, ' ').slice(0, 80)}` : '';
-    lines.push(`  #${String(priorityIndex + 1).padStart(2, '0')} ${statusLabels[row.status] || String(row.status).toUpperCase()} ${name(row)} | ${elapsed}${detail}${reason}`);
+  const ordered = rows.slice().sort((a, b) => priority(a, 0) - priority(b, 0));
+  const groups = [
+    ['STREAMS VÁLIDOS', [...ok, ...partial], (row) => `${statusLabels[row.status] || 'OK'} | ${count(row)} ${unit}${reason(row) ? ` | ${reason(row)}` : ''}`],
+    ['SEM STREAMS', empty, (row) => `VAZIA${reason(row) ? ` | ${reason(row)}` : ''}`],
+    ['ERROS', errors, (row) => `ERRO${row.statusCode ? ` HTTP ${row.statusCode}` : ''}${reason(row) ? ` | ${reason(row)}` : ''}`],
+    ['TIMEOUTS', timeouts, (row) => `TIMEOUT${reason(row) ? ` | ${reason(row)}` : ''}`],
+    ['ABORTADAS', aborted, (row) => `ABORTADA${reason(row) ? ` | ${reason(row)}` : ''}`]
+  ];
+  for (const [title, group, detail] of groups) {
+    if (!group.length) continue;
+    lines.push(`  ${title}:`);
+    for (const row of group.slice().sort((a, b) => priority(a, 0) - priority(b, 0))) {
+      lines.push(`    ${formatRow(row, ordered.indexOf(row), detail(row))}`);
+    }
   }
-  if (empty.length) lines.push(`  VAZIAS (sem mídia): ${empty.length} | fontes individuais no JSONL`);
+  const consulted = ordered.filter((row) => !unstarted(row));
+  if (consulted.length) {
+    lines.push('  PRIORIDADES CONSULTADAS:');
+    for (const row of consulted) lines.push(`    #${String(priority(row, consulted.indexOf(row))).padStart(2, '0')} ${name(row)}`);
+  }
   if (skipped.length) {
-    const reason = String(skipped[0].reason || 'faixa prioritária concluída').replace(/\s+/g, ' ').slice(0, 100);
-    lines.push(`  ADIADAS POR PRIORIDADE: ${skipped.length}${reason ? ` | ${reason}` : ''} (nomes individuais no JSONL)`);
+    lines.push(`  ADIADAS POR PRIORIDADE: ${skipped.length} | ${reason(skipped[0], 'faixa prioritária concluída')}`);
+    for (const row of skipped) lines.push(`    ${formatRow(row, ordered.length + skipped.indexOf(row), reason(row, 'adiada'))}`);
   }
   if (notStarted.length) {
-    const groups = new Map();
+    const notStartedReasons = new Map();
     for (const row of notStarted) {
-      const reason = String(row.reason || 'orçamento/encerramento').replace(/\s+/g, ' ').slice(0, 90);
-      groups.set(reason, (groups.get(reason) || 0) + 1);
+      const text = reason(row, 'orçamento/encerramento');
+      notStartedReasons.set(text, (notStartedReasons.get(text) || 0) + 1);
     }
-    for (const [reason, total] of [...groups].slice(0, 3)) lines.push(`  NÃO INICIADAS: ${total} | ${reason} (nomes individuais no JSONL)`);
+    for (const [text, total] of [...notStartedReasons].slice(0, 3)) lines.push(`  NÃO INICIADAS: ${total} | ${text}`);
   }
   return lines;
 }
@@ -4360,8 +4505,28 @@ function sourceLog(event, details = {}) {
   if (event === 'provider-search-complete') {
     if (safeDetails.localFallbackDeferred) {
       const failures = Array.isArray(safeDetails.failedProviderResults) ? safeDetails.failedProviderResults : [];
-      const timeoutCount = failures.filter((failure) => /timeout/i.test(String(failure.error || ''))).length;
-      console.log(`[FONTES/PROVEDORES] API hospedada: lotes ${safeDetails.completedBatches || 0}/${safeDetails.requestedBatches || 0} | streams=${safeDetails.streams || 0} | falhas=${failures.length} | timeouts=${timeoutCount} | não iniciados=${safeDetails.unattemptedBatches || 0} | ${safeDetails.elapsedMs || 0}ms`);
+      const batchFailures = Array.isArray(safeDetails.failedBatchDetails) ? safeDetails.failedBatchDetails : [];
+      const timeoutFailures = batchFailures.filter((failure) => failure?.timeout || /timeout/i.test(String(failure?.message || failure?.error || '')));
+      const errorFailures = batchFailures.filter((failure) => !timeoutFailures.includes(failure));
+      const consulted = [...new Set((Array.isArray(safeDetails.consultedProviderIds) ? safeDetails.consultedProviderIds : []).map(String))];
+      const priority = [...new Set((Array.isArray(safeDetails.priorityProviderIds) ? safeDetails.priorityProviderIds : []).map(String))];
+      const validProviders = [...new Set((Array.isArray(safeDetails.validStreamProviders) ? safeDetails.validStreamProviders : []).map(String).filter(Boolean))];
+      const failedIds = [...new Set(failures.map((failure) => String(failure?.id || failure?.sourceId || '').trim()).filter(Boolean))];
+      const omitted = (Array.isArray(safeDetails.unattemptedProviderIds) ? safeDetails.unattemptedProviderIds : []).map(String);
+      console.log(`[FONTES/PROVEDORES] API hospedada | lotes=${safeDetails.completedBatches || 0}/${safeDetails.requestedBatches || 0} | streams válidos=${safeDetails.streams || 0} | falhas=${failures.length + errorFailures.length} | timeouts=${timeoutFailures.length} | adiadas=${omitted.length} | ${safeDetails.elapsedMs || 0}ms`);
+      console.log(`  PRIORIDADES ENVIADAS À API: ${consulted.length}/${priority.length || consulted.length}`);
+      for (const [index, id] of consulted.entries()) console.log(`    #${String(index + 1).padStart(2, '0')} ${id}`);
+      for (const provider of validProviders) console.log(`  STREAM VÁLIDO: ${provider}`);
+      for (const id of failedIds) console.log(`  ERRO NO PROVIDER: ${id}`);
+      for (const failure of errorFailures) {
+        const providers = Array.isArray(failure.providers) && failure.providers.length ? failure.providers : ['API de providers'];
+        for (const provider of providers) console.log(`  ERRO: ${provider}${failure.statusCode ? ` | HTTP ${failure.statusCode}` : ''} | ${String(failure.message || 'erro').slice(0, 120)}`);
+      }
+      for (const failure of timeoutFailures) {
+        const providers = Array.isArray(failure.providers) && failure.providers.length ? failure.providers : ['API de providers'];
+        for (const provider of providers) console.log(`  TIMEOUT: ${provider} | ${String(failure.message || 'tempo excedido').slice(0, 120)}`);
+      }
+      for (const id of omitted) console.log(`  NÃO CONSULTADA/ADIADA: ${id}`);
       return;
     }
     for (const line of formatSourceStatusSummary('PROVEDORES', safeDetails.sources)) console.log(line);
@@ -7891,7 +8056,7 @@ builder.defineCatalogHandler(
 
 builder.defineMetaHandler(
   async ({ type, id }) => {
-    if (String(id).startsWith(LiveTv.CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EVENT_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_EVENT_PREFIX)) {
+    if (String(id).startsWith(LiveTv.CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EVENT_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_EVENT_PREFIX) || String(id).startsWith(LiveTv.GUIREPO_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.GUIREPO_EVENT_PREFIX)) {
       return { meta: await LiveTv.meta(type, id) };
     }
     const movieMatch = parseXtreamMediaId('movie', id);
@@ -8023,7 +8188,7 @@ builder.defineMetaHandler(
 
 builder.defineStreamHandler(
   async ({ type, id }) => {
-    if (String(id).startsWith(LiveTv.CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EVENT_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_EVENT_PREFIX)) {
+    if (String(id).startsWith(LiveTv.CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EVENT_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.EMBEDTV_EVENT_PREFIX) || String(id).startsWith(LiveTv.GUIREPO_CHANNEL_PREFIX) || String(id).startsWith(LiveTv.GUIREPO_EVENT_PREFIX)) {
       return LiveTv.streams(type, id);
     }
     const rawId = String(id || '').trim();
