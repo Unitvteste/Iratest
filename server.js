@@ -19,6 +19,7 @@ const getRouter = require('stremio-addon-sdk/src/getRouter');
 const { fetch: undiciFetch, Agent } = require('undici');
 const { firstNonEmptySequential } = require('./provedor/catalog-sequence');
 const PROVIDERS_API_BASE = String(CONFIG.PROVIDERS_API_BASE || '').replace(/\/$/, '');
+const ANIME_PROVIDERS_API_BASE = String(CONFIG.ANIME_PROVIDERS_API_BASE || PROVIDERS_API_BASE).replace(/\/$/, '');
 const XTREAM_API_BASE = String(CONFIG.XTREAM_API_BASE || '').replace(/\/$/, '');
 const CATALOG_XTREAM_SOURCE_IDS = Object.freeze(Array.isArray(CONFIG.XTREAM_CATALOG_PRIORITY)
   ? [...new Set(CONFIG.XTREAM_CATALOG_PRIORITY.map((id) => String(id).trim().toLowerCase()).filter(Boolean))]
@@ -3280,7 +3281,7 @@ const ANIME_PROVIDER_SEARCH_PRIORITY_IDS = Object.freeze([
   'animy', 'animesfhd', 'animeshd', 'otakulogia', 'animescloud', 'animesdrive',
   'anizone', 'topanimes', 'animeq', 'animesdigital', 'animesonlineblue',
   'animesonlinecloud', 'oxeanimes', 'superanimes', 'anibunker', 'anizero',
-  'anitube', 'uniquestream'
+  'anitube', 'uniquestream', 'doramasonline', 'doramogo', 'seudorama'
 ]);
 
 function isAnimeMetadata(result = {}) {
@@ -3311,6 +3312,9 @@ function isAnimeMetadata(result = {}) {
     });
   if (languages.some((value) => value === 'ja' || value === 'jpn' || value.startsWith('ja-') || value === 'japanese')
     || countries.some((value) => value === 'jp' || value === 'japan' || value === 'japao')) return true;
+  const isAsianDorama = languages.some((value) => ['ko', 'kor', 'zh', 'zho', 'cn', 'chi'].includes(value))
+    || countries.some((value) => ['kr', 'korea', 'south korea', 'cn', 'china', 'taiwan', 'tw'].includes(value));
+  if (isAsianDorama && !isAnimation && !explicitAnime) return true;
   const keywordValues = [result.keywords, result.tags, result.type, result.format]
     .flatMap((value) => Array.isArray(value) ? value : (value == null ? [] : [value]))
     .map((value) => typeof value === 'object' ? value.name || value.label || value.keyword || '' : value);
@@ -3926,7 +3930,7 @@ function hostedApiSignal(parentSignal, timeoutMs) {
   } };
 }
 
-async function searchHostedProviders({ tmdbId, mediaType, season, episode, providerIds, signal, timeoutMs }) {
+async function searchHostedProviders({ tmdbId, mediaType, season, episode, providerIds, signal, timeoutMs, apiBase = PROVIDERS_API_BASE }) {
   const ids = [...new Set((Array.isArray(providerIds) ? providerIds : []).map((id) => String(id).toLowerCase()).filter(Boolean))];
   if (!ids.length || signal?.aborted) return { streams: [], requestedBatches: 0, successfulBatches: 0, failedBatches: [] };
   // A API hospedada aceita até oito IDs. A limitação de processos simultâneos
@@ -3943,7 +3947,7 @@ async function searchHostedProviders({ tmdbId, mediaType, season, episode, provi
     const request = hostedApiSignal(signal, remainingMs);
     const batchStartedAt = Date.now();
     try {
-      const response = await undiciFetch(`${PROVIDERS_API_BASE}/api/v1/search`, {
+      const response = await undiciFetch(`${String(apiBase || '').replace(/\/$/, '')}/api/v1/search`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ tmdbId, mediaType, season, episode, providerIds: batch }),
@@ -4046,10 +4050,11 @@ async function _getDirectProviderApiStreams(type, imdbId, tmdbResult, idMatch, s
     const priority = isAnimeMetadata(tmdbResult)
       ? ANIME_PROVIDER_SEARCH_PRIORITY_IDS
       : PROVIDER_SEARCH_PRIORITY_IDS;
+    const providerApiBase = isAnimeMetadata(tmdbResult) ? ANIME_PROVIDERS_API_BASE : PROVIDERS_API_BASE;
     let hostedResult = null;
     let hostedFailure = null;
     const apiStartedAt = Date.now();
-    if (PROVIDERS_API_BASE) {
+    if (providerApiBase) {
       try {
         hostedResult = await hostedSearch({
           tmdbId,
@@ -4058,7 +4063,8 @@ async function _getDirectProviderApiStreams(type, imdbId, tmdbResult, idMatch, s
           episode: episode || null,
           providerIds: priority,
           signal,
-          timeoutMs: Math.min(25000, DIRECT_PROVIDER_API_TIMEOUT_MS, budgetMs)
+          timeoutMs: Math.min(25000, DIRECT_PROVIDER_API_TIMEOUT_MS, budgetMs),
+          apiBase: providerApiBase
         });
       } catch (error) {
         hostedFailure = {
@@ -4070,7 +4076,7 @@ async function _getDirectProviderApiStreams(type, imdbId, tmdbResult, idMatch, s
         };
       }
     } else {
-      hostedFailure = { message: 'PROVIDERS_API_BASE não configurada', timeout: false };
+      hostedFailure = { message: isAnimeMetadata(tmdbResult) ? 'ANIME_PROVIDERS_API_BASE não configurada' : 'PROVIDERS_API_BASE não configurada', timeout: false };
     }
     hostedApiElapsedMs = Number(hostedResult?.elapsedMs) || Date.now() - apiStartedAt;
     const remoteStreams = Array.isArray(hostedResult?.streams) ? hostedResult.streams : [];
@@ -4109,7 +4115,8 @@ async function _getDirectProviderApiStreams(type, imdbId, tmdbResult, idMatch, s
       id: imdb || tmdbId,
       type,
       anime: isAnimeMetadata(tmdbResult),
-      configured: Boolean(PROVIDERS_API_BASE),
+      configured: Boolean(providerApiBase),
+      apiBase: isAnimeMetadata(tmdbResult) ? 'anime' : 'general',
       elapsedMs: Number(hostedResult?.elapsedMs) || Date.now() - apiStartedAt,
       requestedBatches,
       completedBatches: Number(hostedResult?.completedBatches) || 0,
