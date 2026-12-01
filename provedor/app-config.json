@@ -1,5 +1,5 @@
 {
-  "PORT": 3000,
+  "PORT": 8080,
   "TMDB_LANGUAGE": "pt-BR",
   "CONTENT_PROFILE": "clean",
   "CACHE_TTL_MS": "900000",
