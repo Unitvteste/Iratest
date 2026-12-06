@@ -17,7 +17,7 @@
     "brflix",
     "myembed",
     "megaembed",
-    "pobreflixtv",
+    "primeflix",
     "streamberry",
     "redecanais",
     "redecanais-deals",
@@ -27,7 +27,7 @@
     "filmeflix",
     "saimotv",
     "pomfy",
-    "primeflix"
+    "pobreflixtv"
   ],
   "XTREAM_SEARCH_PRIORITY": [
     "auth-cnx",
