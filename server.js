@@ -542,7 +542,7 @@ const LiveTv = (() => {
 const dns = require('node:dns').promises;
 const net = require('node:net');
 
-const API_BASE = (CONFIG.LIVE_TV_API_BASE || 'https://api.reidoscanais.si').replace(/\/$/, '');
+const API_BASE = (CONFIG.LIVE_TV_API_BASE || 'https://api.reidoscanais.love').replace(/\/$/, '');
 const LIVE_TV_FALLBACK_BASE = String(CONFIG.LIVE_TV_FALLBACK_BASE || '').replace(/\/$/, '');
 const EMBED_CANAIS_HOME = (CONFIG.EMBED_CANAIS_HOME || 'https://embedcanais.online/').replace(/\/$/, '/');
 const EMBED_CANAIS_TIMEOUT_MS = boundedInt(CONFIG.EMBED_CANAIS_TIMEOUT_MS, 25000, 3000, 25000);
