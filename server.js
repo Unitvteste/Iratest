@@ -542,7 +542,7 @@ const LiveTv = (() => {
 const dns = require('node:dns').promises;
 const net = require('node:net');
 
-const API_BASE = (CONFIG.LIVE_TV_API_BASE || 'https://api.reidoscanais.love').replace(/\/$/, '');
+const API_BASE = (CONFIG.LIVE_TV_API_BASE || 'https://api.reidoscanais.si').replace(/\/$/, '');
 const LIVE_TV_FALLBACK_BASE = String(CONFIG.LIVE_TV_FALLBACK_BASE || '').replace(/\/$/, '');
 const EMBED_CANAIS_HOME = (CONFIG.EMBED_CANAIS_HOME || 'https://embedcanais.online/').replace(/\/$/, '/');
 const EMBED_CANAIS_TIMEOUT_MS = boundedInt(CONFIG.EMBED_CANAIS_TIMEOUT_MS, 25000, 3000, 25000);
@@ -1595,6 +1595,23 @@ function streamCandidates(item) {
   return result;
 }
 
+function reiPublicChannelPage(item) {
+  const channelId = String(item?.id || item?.slug || '').trim();
+  if (!channelId || /[^A-Za-z0-9_-]/.test(channelId)) return '';
+  return `https://reidoscanais.love/canal/${encodeURIComponent(channelId)}`;
+}
+
+function reiPublicPageStream(item) {
+  const url = reiPublicChannelPage(item);
+  if (!url) return null;
+  return {
+    name: '🌐 Rei dos Canais • Player web',
+    title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • Rei dos Canais', 'Player web'].join('\n'),
+    url,
+    behaviorHints: { notWebReady: true }
+  };
+}
+
 function isPublicIp(ip) {
   const version = net.isIP(ip);
   if (version === 4) {
@@ -2054,12 +2071,19 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
       .find((candidate) => isEmbedTvHlsSourceUrl(candidate));
     if (errorTxtUrl) {
       sourceLog('embedtv-error-txt-direct-selected', { id, channelId: item.id, mode: 'apitv-error-txt' });
+      const request = {
+        'User-Agent': DEFAULT_UA,
+        Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
+        Referer: item.sourceUrl || EMBEDTV_SOURCE_REFERER
+      };
+      const origin = originOf(request.Referer);
+      if (origin) request.Origin = origin;
       return { streams: [{
         name: '📡 EmbedTV • ao vivo',
         title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • EmbedTV', 'Ao Vivo'].join('\n'),
         url: errorTxtUrl,
         type: 'hls',
-        behaviorHints: { notWebReady: true }
+        behaviorHints: { notWebReady: true, proxyHeaders: { request } }
       }] };
     }
     if (item.__embedTvLocalFallback && localDirectUrl) {
@@ -2288,7 +2312,7 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
     const alternatives = captured.filter((option) => !option.isEmbed && isDirectPlaybackUrl(option.url) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')));
     const playbackOptions = prioritizeEmbedCanais(alternatives);
     if (playbackOptions.length) {
-      return { streams: playbackOptions.map((option, index) => {
+      const streams = playbackOptions.map((option, index) => {
         const request = {
           'User-Agent': option.userAgent || DEFAULT_UA,
           Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
@@ -2312,7 +2336,12 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
             proxyHeaders: { request }
           }
         };
-      }) };
+      });
+      if (isReiItem && !String(id).startsWith(EVENT_PREFIX)) {
+        const pageStream = reiPublicPageStream(item);
+        if (pageStream && !streams.some((stream) => stream.url === pageStream.url)) streams.push(pageStream);
+      }
+      return { streams };
     }
   }
   const registered = verifiedStreams[key] || verifiedStreams[slug(key)];
@@ -2345,6 +2374,13 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   if (mainCatalogJsonFallback) return mainCatalogJsonFallback;
 
   if (isReiItem) {
+    if (!String(id).startsWith(EVENT_PREFIX)) {
+      const pageStream = reiPublicPageStream(item);
+      if (pageStream) {
+        sourceLog('rei-public-page-fallback-selected', { id, url: pageStream.url });
+        return { streams: [pageStream] };
+      }
+    }
     sourceLog('rei-direct-only-no-playback', {
       id,
       item: item.name || item.title || key,
