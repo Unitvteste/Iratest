@@ -1595,23 +1595,6 @@ function streamCandidates(item) {
   return result;
 }
 
-function reiPublicChannelPage(item) {
-  const channelId = String(item?.id || item?.slug || '').trim();
-  if (!channelId || /[^A-Za-z0-9_-]/.test(channelId)) return '';
-  return `https://reidoscanais.love/canal/${encodeURIComponent(channelId)}`;
-}
-
-function reiPublicPageStream(item) {
-  const url = reiPublicChannelPage(item);
-  if (!url) return null;
-  return {
-    name: '🌐 Rei dos Canais • Player web',
-    title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • Rei dos Canais', 'Player web'].join('\n'),
-    url,
-    behaviorHints: { notWebReady: true }
-  };
-}
-
 function isPublicIp(ip) {
   const version = net.isIP(ip);
   if (version === 4) {
@@ -1681,6 +1664,82 @@ function extractM3u8Urls(text, baseUrl) {
     }
   }
   return found;
+}
+
+function extractObfuscatedPlayerLinks(text, baseUrl) {
+  const source = String(text || '');
+  const decoded = [];
+  const addDecoded = (value) => {
+    const candidate = String(value || '').trim();
+    if (candidate) decoded.push(candidate);
+  };
+  for (const match of source.matchAll(/atob\(['"]([^'"]+)['"]\)\s*,\s*[A-Za-z_$][\w$]*\s*=\s*atob\(['"]([^'"]+)['"]\)/gi)) {
+    try {
+      const payload = Buffer.from(match[1], 'base64');
+      const key = Buffer.from(match[2], 'base64');
+      if (!payload.length || !key.length) continue;
+      const result = Buffer.alloc(payload.length);
+      for (let index = 0; index < payload.length; index += 1) result[index] = payload[index] ^ key[index % key.length];
+      addDecoded(result.toString('latin1').split('').reverse().join(''));
+    } catch { /* camada ofuscada inválida */ }
+  }
+  const arrayPayload = source.match(/(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*=\s*\[((?:'[^']*'|"[^"]*"|\s|,)+)\]\s*,\s*[A-Za-z_$][\w$]*\s*=\s*\[([0-9,\s]+)\]\s*,\s*[A-Za-z_$][\w$]*\s*=\s*['"]([^'"]+)['"]/s);
+  if (arrayPayload) {
+    try {
+      const values = [...arrayPayload[1].matchAll(/['"]((?:\\.|[^'"\\])*)['"]/g)].map((match) => match[1]);
+      const order = arrayPayload[2].split(',').map((value) => Number(value.trim())).filter(Number.isInteger);
+      const payload = Buffer.from(order.map((index) => values[index] || '').join(''), 'base64');
+      const key = Buffer.from(arrayPayload[3].split('').reverse().join(''), 'base64');
+      if (payload.length && key.length) {
+        const result = Buffer.alloc(payload.length);
+        for (let index = 0; index < payload.length; index += 1) result[index] = payload[index] ^ key[index % key.length];
+        addDecoded(result.toString('utf8'));
+      }
+    } catch { /* payload em arrays inválido */ }
+  }
+  const nni = source.match(/var\s+NNI\s*=\s*\[([\s\S]*?)\]\s*;[\s\S]*?parseInt\(atob\(value\)[\s\S]*?-\s*(\d+)/i);
+  if (nni) {
+    try {
+      const values = [...nni[1].matchAll(/['"]([^'"]+)['"]/g)].map((match) => match[1]);
+      const offset = Number(nni[2]);
+      addDecoded(values.map((value) => String.fromCharCode(parseInt(Buffer.from(value, 'base64').toString().replace(/\D/g, ''), 10) - offset)).join(''));
+    } catch { /* payload NNI inválido */ }
+  }
+  const results = new Set();
+  for (const value of decoded) {
+    for (const url of extractObfuscatedPlayerLinks(value, baseUrl)) results.add(url);
+  }
+  for (const value of decoded) {
+    for (const url of extractM3u8Urls(value, baseUrl)) results.add(url);
+    // Algumas páginas não decodificam um HTML com iframe. Elas decodificam
+    // diretamente a URL do iframe e a atribuem a elemento.src. Encaminhe essa
+    // URL para a fila de captura; captureCandidatePlayback só a publica se
+    // encontrar uma mídia .m3u8/.mpd/.mp4/.m4v válida.
+    for (const match of String(value).matchAll(/https?:\/\/[^\s"'<>]+/gi)) {
+      const url = match[0].replace(/[),;]+$/g, '');
+      if (!isAnalyticsOrAdUrl(url)) results.add(url);
+    }
+    for (const match of value.matchAll(/(?:iframe\.src|\.src|src)\s*=\s*['"]([^'"]+)['"]/gi)) {
+      try {
+        const url = new URL(match[1], baseUrl).href;
+        if (/^https?:\/\//i.test(url) && !isAnalyticsOrAdUrl(url)) results.add(url);
+      } catch { /* URL decodificada inválida */ }
+    }
+    // A página esportiva atual injeta um HTML intermediário com
+    // <iframe src="..."> via document.write. O iframe é apenas uma etapa
+    // interna de captura; nunca é devolvido ao Stremio como player.
+    for (const match of value.matchAll(/<iframe\b[^>]*?\bsrc\s*=\s*['"]([^'"]+)['"]/gi)) {
+      try {
+        const url = new URL(match[1], baseUrl).href;
+        if (/^https?:\/\//i.test(url) && !isAnalyticsOrAdUrl(url)) results.add(url);
+      } catch { /* iframe decodificado inválido */ }
+    }
+    for (const match of value.matchAll(/https?:\/\/[^\s"'<>]+/gi)) {
+      const url = match[0].replace(/[),;]+$/g, '');
+      if (isDirectPlaybackUrl(url) && !isLikelyInvalidPlaybackUrl(url)) results.add(url);
+    }
+  }
+  return [...results];
 }
 
 function extractReiM3u8Urls(text) {
@@ -1783,6 +1842,7 @@ function extractPageLinks(html, baseUrl) {
       if (!links.some((entry) => entry.url === url.href)) links.push({ url: url.href, kind });
     } catch { /* URL incompleta */ }
   };
+  for (const url of extractObfuscatedPlayerLinks(source, baseUrl)) add(url, 'obfuscated-player');
   for (const match of source.matchAll(/<iframe\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) add(match[1], 'iframe');
   for (const match of source.matchAll(/<(?:video|source)\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) add(match[1], 'media');
   for (const match of source.matchAll(/<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) add(match[1], 'script');
@@ -1868,7 +1928,8 @@ async function captureCandidatePlayback(candidate, itemKey, deadline = Date.now(
       const { text, url: finalUrl } = await fetchPublicText(current.url, current.referer, remainingMs);
       const media = [...new Set([
         ...extractM3u8Urls(text, finalUrl),
-        ...extractReiM3u8Urls(text)
+        ...extractReiM3u8Urls(text),
+        ...extractObfuscatedPlayerLinks(text, finalUrl).filter((url) => isDirectPlaybackUrl(url))
       ])];
       if (media.length) {
         const referer = current.kind === 'script' ? current.referer : finalUrl;
@@ -2337,10 +2398,6 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
           }
         };
       });
-      if (isReiItem && !String(id).startsWith(EVENT_PREFIX)) {
-        const pageStream = reiPublicPageStream(item);
-        if (pageStream && !streams.some((stream) => stream.url === pageStream.url)) streams.push(pageStream);
-      }
       return { streams };
     }
   }
@@ -2374,13 +2431,6 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   if (mainCatalogJsonFallback) return mainCatalogJsonFallback;
 
   if (isReiItem) {
-    if (!String(id).startsWith(EVENT_PREFIX)) {
-      const pageStream = reiPublicPageStream(item);
-      if (pageStream) {
-        sourceLog('rei-public-page-fallback-selected', { id, url: pageStream.url });
-        return { streams: [pageStream] };
-      }
-    }
     sourceLog('rei-direct-only-no-playback', {
       id,
       item: item.name || item.title || key,
