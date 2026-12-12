@@ -542,7 +542,8 @@ const LiveTv = (() => {
 const dns = require('node:dns').promises;
 const net = require('node:net');
 
-const API_BASE = (CONFIG.LIVE_TV_API_BASE || 'https://api.reidoscanais.si').replace(/\/$/, '');
+const APITV_BASE = (CONFIG.APITV_API_BASE || process.env.APITV_API_BASE || 'https://apitvaddon-production.up.railway.app/api/v1').replace(/\/$/, '');
+const API_BASE = (CONFIG.LIVE_TV_API_BASE || APITV_BASE).replace(/\/$/, '');
 const LIVE_TV_FALLBACK_BASE = String(CONFIG.LIVE_TV_FALLBACK_BASE || '').replace(/\/$/, '');
 const EMBED_CANAIS_HOME = (CONFIG.EMBED_CANAIS_HOME || 'https://embedcanais.online/').replace(/\/$/, '/');
 const EMBED_CANAIS_TIMEOUT_MS = boundedInt(CONFIG.EMBED_CANAIS_TIMEOUT_MS, 25000, 3000, 25000);
@@ -552,10 +553,14 @@ const CHANNEL_CATALOG_ID = 'iracematv';
 const LIVE_EVENTS_CATALOG_ID = 'iracematv_events';
 const UPCOMING_EVENTS_CATALOG_ID = 'iracematv_upcoming';
 const ALL_EVENTS_CATALOG_ID = 'iracematv_all_events';
-const EMBEDTV_API_BASE = (CONFIG.EMBEDTV_API_BASE || 'https://embedtv.my').replace(/\/$/, '');
-const EMBEDTV_FALLBACK_BASE = String(CONFIG.EMBEDTV_FALLBACK_BASE || '').replace(/\/$/, '');
+const EMBEDTV_API_BASE = (CONFIG.EMBEDTV_API_BASE || APITV_BASE).replace(/\/$/, '');
+const EMBEDTV_FALLBACK_BASE = ''; // Somente o JSON enviado pelo usuário é fallback local.
 const EMBEDTV_SOURCE_REFERER = CONFIG.EMBEDTV_SOURCE_REFERER || 'https://embedtv.my/';
 const EMBEDTV_API_TIMEOUT_MS = boundedInt(CONFIG.EMBEDTV_API_TIMEOUT_MS, 7000, 1000, 7000);
+// A resolução de um canal EmbedTV pode passar por: checagem do error.txt,
+// player do Rei (captura + validação) e página do EmbedTV. O prazo precisa
+// acomodar essa cadeia sem estourar antes da última tentativa.
+const EMBEDTV_STREAM_DEADLINE_MS = boundedInt(CONFIG.EMBEDTV_STREAM_DEADLINE_MS, 11000, 5000, 25000);
 const EMBEDTV_CHANNEL_CATALOG_ID = 'iracematv_embedtv';
 const EMBEDTV_EVENTS_CATALOG_ID = 'iracematv_agenda';
 const EMBEDTV_CHANNEL_PREFIX = 'iracematv_embedtv_channel_';
@@ -669,9 +674,13 @@ function extractEmbedTvErrorSources(html) {
 async function chooseEmbedTvErrorSource(sources, pageUrl, timeoutMs = 4000) {
   const candidates = [...new Set((Array.isArray(sources) ? sources : []).filter(isEmbedTvHlsSourceUrl))].slice(0, 8);
   if (!candidates.length) return null;
-  const capturedLocalSource = candidates.find((source) => EMBEDTV_TRUSTED_JSON_SOURCES.has(source));
-  if (capturedLocalSource) return capturedLocalSource;
   const referer = pageUrl || EMBEDTV_SOURCE_REFERER;
+  // "Captured" no JSON não garante que o link ainda responde: ele pode ter
+  // expirado. Confirma a playlist antes de usá-lo como atalho.
+  const capturedLocalSource = candidates.find((source) => EMBEDTV_TRUSTED_JSON_SOURCES.has(source));
+  if (capturedLocalSource && await embedTvSourceIsPlayable(capturedLocalSource, referer, Math.min(2500, Number(timeoutMs) || 2500))) {
+    return capturedLocalSource;
+  }
   const checks = await Promise.all(candidates.map(async (source) => {
     try {
       const response = await fetch(source, {
@@ -705,12 +714,21 @@ async function chooseEmbedTvErrorSource(sources, pageUrl, timeoutMs = 4000) {
   }));
   return checks.find(Boolean) || null;
 }
-const EMBEDTV_FALLBACK_CONFIG = CONFIG.EMBEDTV_FALLBACK_FILE || 'Embedtv.json';
-const EMBEDTV_FALLBACK_FILE = path.isAbsolute(String(EMBEDTV_FALLBACK_CONFIG)) ? String(EMBEDTV_FALLBACK_CONFIG) : path.resolve(__dirname, String(EMBEDTV_FALLBACK_CONFIG));
+const EMBEDTV_FALLBACK_FILE = ''; // O addon é API-only; não ler arquivos locais.
 const EMBEDTV_ERROR_FALLBACKS = new Map();
 const EMBEDTV_LOCAL_CHANNEL_URLS = new Map();
 const EMBEDTV_VALIDATED_SOURCES = new Set();
 const EMBEDTV_TRUSTED_JSON_SOURCES = new Set();
+// O JSON capturado e a API podem publicar error.txt que já expirou. Antes de
+// devolver um link direto, ele é testado; resultados negativos ficam em cache
+// por um minuto para não repetir a mesma verificação em cada requisição.
+const EMBEDTV_SOURCE_CHECK_TTL_MS = 60_000;
+const EMBEDTV_REJECTED_SOURCES = new Map();
+// O EmbedTV está bloqueado pelo Cloudflare; quando o link da API morre, o
+// mesmo canal pode existir no player do Rei dos Canais (rdcanais.pro).
+const EMBEDTV_REI_FALLBACK_ENABLED = !/^(?:0|false|off|no)$/i.test(String(CONFIG.EMBEDTV_REI_FALLBACK ?? 'true'));
+const REI_PREMIUM_FALLBACK_BASE = String(CONFIG.REI_PREMIUM_FALLBACK_BASE || 'https://rdcanais.pro').replace(/\/$/, '');
+const REI_PREMIUM_FALLBACK_TIMEOUT_MS = boundedInt(CONFIG.REI_PREMIUM_FALLBACK_TIMEOUT_MS, 6000, 1500, 12000);
 try {
   const fallbackPayload = JSON.parse(fs.readFileSync(EMBEDTV_FALLBACK_FILE, 'utf8'));
   const fallbackItems = Array.isArray(fallbackPayload) ? fallbackPayload : (fallbackPayload.channels || fallbackPayload.items || fallbackPayload.data);
@@ -755,38 +773,113 @@ async function embedTvLocalFileStream(id, item, url, reason) {
   };
   const origin = originOf(referer);
   if (origin) request.Origin = origin;
-  sourceLog('embedtv-json-direct-fallback', { id, channelId: item.id, reason });
+  const proxiedUrl = `${addonPublicBaseUrl()}/rei-direct.m3u8?source=${encodeURIComponent(encodeBase64Url(media.url))}&referer=${encodeURIComponent(encodeBase64Url(referer))}`;
+  sourceLog('embedtv-json-proxy-fallback', { id, channelId: item.id, reason, source: media.url });
   return { streams: [{
-    name: '📡 EmbedTV • Link direto do JSON',
+    name: '📡 EmbedTV • Proxy HLS',
     title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • EmbedTV', 'Ao Vivo'].join('\n'),
-    url: media.url,
+    url: proxiedUrl,
     type: media.type,
-    behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+    behaviorHints: { notWebReady: true }
   }] };
 }
-function embedTvMainCatalogJsonFallback(id, item) {
+async function embedTvMainCatalogJsonFallback(id, item) {
   if (!String(id).startsWith(CHANNEL_PREFIX)) return null;
   const capturedSource = EMBEDTV_ERROR_FALLBACKS.get(String(item?.id || '').trim());
   if (capturedSource && EMBEDTV_TRUSTED_JSON_SOURCES.has(capturedSource)) {
-    const referer = EMBEDTV_SOURCE_REFERER;
-    const request = {
-      'User-Agent': DEFAULT_UA,
-      Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
-      Referer: referer
-    };
-    const origin = originOf(referer);
-    if (origin) request.Origin = origin;
-    sourceLog('embedtv-json-captured-direct-fallback', { id, channelId: item.id, reason: 'main-catalog-no-direct-media' });
-    return { streams: [{
-      name: '📡 EmbedTV • HLS do JSON',
-      title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • EmbedTV', 'Ao Vivo'].join('\n'),
-      url: capturedSource,
-      type: 'hls',
-      behaviorHints: { notWebReady: true, proxyHeaders: { request } }
-    }] };
+    // O JSON é um retrato antigo: o host pode já ter expirado (404/403).
+    if (await embedTvSourceIsPlayable(capturedSource, EMBEDTV_SOURCE_REFERER, 2500)) {
+      const referer = EMBEDTV_SOURCE_REFERER;
+      const request = {
+        'User-Agent': DEFAULT_UA,
+        Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
+        Referer: referer
+      };
+      const origin = originOf(referer);
+      if (origin) request.Origin = origin;
+      sourceLog('embedtv-json-captured-direct-fallback', { id, channelId: item.id, reason: 'main-catalog-no-direct-media' });
+      return { streams: [{
+        name: '📡 EmbedTV • HLS do JSON',
+        title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • EmbedTV', 'Ao Vivo'].join('\n'),
+        url: capturedSource,
+        type: 'hls',
+        behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+      }] };
+    }
+    sourceLog('embedtv-json-captured-source-dead', { id, channelId: item.id, url: capturedSource });
   }
   const url = embedTvLocalDirectUrlFor(item);
   return url ? embedTvLocalFileStream(id, item, url, 'main-catalog-no-direct-media') : null;
+}
+
+// Slug usado pelo player do Rei dos Canais para o mesmo canal.
+function reiPremiumFallbackPage(item) {
+  if (!EMBEDTV_REI_FALLBACK_ENABLED) return null;
+  const slugValue = String(item?.slug || item?.id || '').replace(/^embedcanais-/i, '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(slugValue)) return null;
+  return `${REI_PREMIUM_FALLBACK_BASE}/${slugValue}`;
+}
+
+function reiPremiumFallbackPages(item) {
+  if (!EMBEDTV_REI_FALLBACK_ENABLED) return [];
+  const values = [item?.slug, item?.id, item?.name, item?.title].filter(Boolean);
+  const slugs = new Set();
+  for (const value of values) {
+    const candidate = slug(String(value).replace(/^embedcanais-/i, ''));
+    if (/^[a-z0-9][a-z0-9_-]{1,63}$/.test(candidate)) slugs.add(candidate);
+  }
+  // O catálogo Embed Canais usa "aee", enquanto a API live do Rei usa "ae".
+  // Outros aliases podem ser acrescentados aqui sem alterar o catálogo exibido.
+  if (slugs.has('aee')) slugs.add('ae');
+  return [...slugs].map((value) => `${REI_PREMIUM_FALLBACK_BASE}/${value}`);
+}
+
+async function captureReiPremiumFallback(item, itemKey, timeoutMs = REI_PREMIUM_FALLBACK_TIMEOUT_MS) {
+  const pages = reiPremiumFallbackPages(item);
+  if (!pages.length) return null;
+  const budget = Math.max(1500, Number(timeoutMs) || REI_PREMIUM_FALLBACK_TIMEOUT_MS);
+  let page = '';
+  // O player redireciona (302) para a home quando o canal não existe lá;
+  // um HEAD evita baixar a página inteira nesses casos.
+  for (const candidatePage of pages) {
+    try {
+      const head = await fetch(candidatePage, {
+        method: 'HEAD',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(Math.min(4000, budget)),
+        headers: { 'user-agent': DEFAULT_UA, accept: 'text/html,application/xhtml+xml,*/*' }
+      });
+      if (head.status >= 200 && head.status < 300) {
+        page = candidatePage;
+        break;
+      }
+      sourceLog('rei-premium-fallback-skip', { item: itemKey, page: candidatePage, status: head.status });
+    } catch (error) {
+      sourceLog('rei-premium-fallback-skip', { item: itemKey, page: candidatePage, message: String(error?.message || error).slice(0, 80) });
+    }
+  }
+  if (!page) return null;
+  const captured = await withTimeout(
+    captureCandidatePlayback({ url: page, pageUrl: page, referer: EMBEDTV_SOURCE_REFERER, label: 'Rei dos Canais' }, itemKey, Date.now() + budget),
+    budget + 250,
+    null
+  );
+  if (!captured) return null;
+  const referer = captured.referer || page;
+  // Os links do CDN são "secure" e expiram; confirma antes de entregar ao player.
+  let validatedUrl = await validateEmbedTvDirectPlaybackUrl(captured.url, referer, 2000);
+  let finalReferer = referer;
+  if (!validatedUrl) {
+    // Alguns CDNs recusam o referer da página; nova tentativa sem cabeçalho.
+    validatedUrl = await validateEmbedTvDirectPlaybackUrl(captured.url, '', 2000);
+    if (validatedUrl) finalReferer = '';
+  }
+  if (!validatedUrl) {
+    sourceLog('rei-premium-fallback-rejected', { item: itemKey, page, url: captured.url, reason: 'captured-url-not-playable' });
+    return null;
+  }
+  sourceLog('rei-premium-fallback-selected', { item: itemKey, page, url: validatedUrl });
+  return { ...captured, url: validatedUrl, referer: finalReferer, origin: originOf(finalReferer) };
 }
 function isDirectPlaybackUrl(value) {
   return typeof value === 'string' && /^https?:\/\//i.test(value) && !isLikelyInvalidPlaybackUrl(value) && !/[\s<>"']/u.test(value) && /\.(?:m3u8|mpd|mp4|m4v|ts)(?:$|[?#])/i.test(value);
@@ -829,6 +922,50 @@ async function validateEmbedTvDirectPlaybackUrl(value, referer = EMBEDTV_SOURCE_
     return valid ? (response.url || value) : null;
   } catch {
     return null;
+  }
+}
+
+async function embedTvSourceIsPlayable(value, referer = EMBEDTV_SOURCE_REFERER, timeoutMs = 2500) {
+  if (!isEmbedTvHlsSourceUrl(value)) return false;
+  if (EMBEDTV_VALIDATED_SOURCES.has(value)) return true;
+  const rejectedAt = EMBEDTV_REJECTED_SOURCES.get(value);
+  if (rejectedAt && Date.now() - rejectedAt < EMBEDTV_SOURCE_CHECK_TTL_MS) return false;
+  const origin = originOf(referer);
+  try {
+    const response = await fetch(value, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(Math.max(1, Math.min(4000, Number(timeoutMs) || 2500))),
+      headers: {
+        'User-Agent': DEFAULT_UA,
+        Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
+        Referer: referer,
+        ...(origin ? { Origin: origin } : {}),
+        Range: 'bytes=0-1023'
+      }
+    });
+    if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`);
+    const contentType = String(response.headers.get('content-type') || '');
+    const reader = response.body?.getReader();
+    let firstChunk = '';
+    if (reader) {
+      try {
+        const result = await reader.read();
+        firstChunk = result.value ? Buffer.from(result.value).toString('utf8') : '';
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    }
+    const playable = /mpegurl|x-mpegurl/i.test(contentType) || /^\uFEFF?\s*#EXTM3U/i.test(firstChunk);
+    if (!playable) throw new Error('conteúdo não é playlist HLS');
+    EMBEDTV_VALIDATED_SOURCES.add(value);
+    EMBEDTV_REJECTED_SOURCES.delete(value);
+    return true;
+  } catch (error) {
+    EMBEDTV_REJECTED_SOURCES.set(value, Date.now());
+    sourceLog('embedtv-source-unplayable', {
+      url: value, referer, message: String(error?.message || error).slice(0, 120)
+    });
+    return false;
   }
 }
 
@@ -978,10 +1115,9 @@ async function fetchJson(endpoint) {
 }
 
 async function fetchLiveItemsPrimaryThenLocal(renderEndpoint, localEndpoint, label) {
-  const stages = [{ id: 'primary', base: API_BASE, endpoint: renderEndpoint }];
-  if (LIVE_TV_FALLBACK_BASE && new URL(LIVE_TV_FALLBACK_BASE).origin !== new URL(API_BASE).origin) {
-    stages.push({ id: 'local', base: LIVE_TV_FALLBACK_BASE, endpoint: localEndpoint });
-  }
+  // Canais e eventos de TV vêm exclusivamente do APITV. Não consultar
+  // arquivo M3U, servidor local ou endpoint alternativo do provedor.
+  const stages = [{ id: 'apitv', base: API_BASE, endpoint: renderEndpoint }];
   const errors = [];
   const result = await firstNonEmptySequential(stages, async (stage) => {
     const payload = await fetchJsonFromBase(stage.base, stage.endpoint);
@@ -1013,9 +1149,7 @@ async function fetchEmbedTvJson(pathname) {
   let lastEmptyPayload = null;
   let lastError = null;
   const deadlineAt = Date.now() + EMBEDTV_API_TIMEOUT_MS;
-  const localFallbackReserveMs = pathname === '/api/channels' && fs.existsSync(EMBEDTV_FALLBACK_FILE)
-    ? Math.min(500, Math.floor(EMBEDTV_API_TIMEOUT_MS * 0.1))
-    : 0;
+  const localFallbackReserveMs = 0;
   for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex += 1) {
     const attempt = attempts[attemptIndex];
     const remainingMs = deadlineAt - Date.now();
@@ -1046,7 +1180,7 @@ async function fetchEmbedTvJson(pathname) {
       sourceLog('embedtv-api-source-error', { phase: attempt.name, path: pathname, error: String(error.message || error).slice(0, 100) });
     }
   }
-  if (pathname === '/api/channels' && fs.existsSync(EMBEDTV_FALLBACK_FILE)) {
+  if (false && pathname === '/api/channels' && EMBEDTV_FALLBACK_FILE && fs.existsSync(EMBEDTV_FALLBACK_FILE)) {
     const payload = JSON.parse(fs.readFileSync(EMBEDTV_FALLBACK_FILE, 'utf8'));
     const channels = Array.isArray(payload) ? payload : (payload?.channels || payload?.items || payload?.data || []);
     sourceLog('embedtv-api-file-fallback', { path: pathname, count: Array.isArray(channels) ? channels.length : 0 });
@@ -1189,16 +1323,8 @@ async function getEmbedCanaisChannels(force = false) {
     throw new Error('API Embed Canais retornou catálogo vazio');
   } catch (error) {
     sourceLog('embedcanais-api-catalog-error', { message: String(error.message || error).slice(0, 120) });
+    throw error;
   }
-  const response = await fetch(EMBED_CANAIS_HOME, {
-    headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': DEFAULT_UA, referer: EMBED_CANAIS_HOME },
-    signal: AbortSignal.timeout(EMBED_CANAIS_TIMEOUT_MS)
-  });
-  if (!response.ok) throw new Error(`Embed Canais respondeu HTTP ${response.status}`);
-  const channels = extractBalancedJsonArray(await response.text(), 'const CHANNELS=');
-  if (!Array.isArray(channels)) throw new Error('Catálogo Embed Canais inválido');
-  cache.embedCanais = { at: Date.now(), data: channels };
-  return channels;
 }
 function embedCanaisKey(value) {
   return normalizeText(value).replace(/[^a-z0-9]+/g, '');
@@ -1235,9 +1361,11 @@ async function getGuiRepoChannels(force = false) {
   const channels = items.filter((item) => item && item.id).map((item) => ({
     ...item,
     __guirepo: true,
-    __guirepoId: String(item.id),
+    // A API pode devolver o ID público `guirepo-grtv:ch:*` ou o ID interno
+    // `grtv:ch:*`; ambos precisam gerar o mesmo id do catálogo.
+    __guirepoId: String(item.__guirepoId || item.guirepoId || item.id).replace(/^guirepo-/, ''),
     source: 'guirepo',
-    source_name: 'TV 2',
+    source_name: 'GuiRepo TV',
     image: item.image || item.logo_url || item.logo || '',
     logo_url: item.logo_url || item.image || item.logo || '',
     category: guirepoCategoryName(item),
@@ -1275,13 +1403,15 @@ async function getGuiRepoStreams(item, event = false) {
   const streams = values.filter((value) => value && (value.url || value.stream_url || value.hls_url)).map((value, index) => {
     const url = value.url || value.stream_url || value.hls_url;
     const referer = value.referer || value.referrer || '';
+    const provider = String(value.source || item.source_name || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim() || 'TV';
+    const cleanLabel = String(value.label || '').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
     const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, video/*, */*', ...(value.headers && typeof value.headers === 'object' ? value.headers : {}) };
     if (referer) request.Referer = referer;
     const origin = originOf(referer);
     if (origin) request.Origin = origin;
     return {
-      name: `📡 ${event ? 'Jogos ao Vivo' : 'TV 2'}${value.label ? ` • ${value.label}` : ''}${index ? ` ${index + 1}` : ''}`,
-      title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'TV 2')}`, `Provedor • ${value.source || item.source_name || (event ? 'Jogos ao Vivo' : 'TV 2')}`, 'Ao vivo'].join('\n'),
+      name: `📡 ${cleanLabel || provider}${index ? ` ${index + 1}` : ''}`,
+      title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'Canal')}`, `Provedor • ${provider}`, 'Ao vivo'].join('\n'),
       url,
       ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
       behaviorHints: { notWebReady: true, ...(Object.keys(request).length > 2 ? { proxyHeaders: { request } } : {}) }
@@ -1293,32 +1423,27 @@ async function getGuiRepoStreams(item, event = false) {
 
 async function getChannels(force = false) {
   if (!force && cache.channels.data && Date.now() - cache.channels.at < API_CACHE_MS) return cache.channels.data;
-  const [liveResult, embedResult, guirepoResult] = await Promise.all([
-    fetchLiveItemsPrimaryThenLocal('/channels?source=live&limit=500', '/channels', 'rei-live-channels'),
+  const [liveResult, embedResult] = await Promise.all([
+    fetchLiveItemsPrimaryThenLocal('/channels?source=live&limit=500', '/channels', 'apitv-live-channels'),
     getEmbedTvChannels().then((items) => ({ items, errors: [] })).catch((error) => {
       sourceLog('embedtv-channel-catalog-error', { message: String(error.message || error).slice(0, 120) });
-      return { items: [], errors: ['primary', 'local'] };
-    }),
-    getGuiRepoChannels().then((items) => ({ items, errors: [] })).catch((error) => {
-      sourceLog('guirepo-channel-catalog-error', { message: String(error.message || error).slice(0, 120) });
-      return { items: [], errors: ['guirepo'] };
+      return { items: [], errors: ['apitv', 'json-fallback'] };
     })
   ]);
   const data = Array.isArray(embedResult.items) ? embedResult.items : [];
   const liveData = Array.isArray(liveResult.items) ? liveResult.items : [];
-  const guirepoData = Array.isArray(guirepoResult.items) ? guirepoResult.items : [];
   if (!data.length && !liveData.length && liveResult.errors.length && embedResult.errors.length) {
     throw new Error('API principal e upstream local de canais indisponíveis');
   }
   const normalizeChannel = (channel, source = '') => {
     const sourceUrl = channel.sourceUrl || channel.source_url || channel.url || channel.href || '';
     const embeds = Array.isArray(channel.embeds) ? channel.embeds : [];
-    return addGloboAlternates({ ...channel, source: channel.source || source, source_name: channel.source_name || (source === 'live-tv' ? REI_EMB_PROVIDER : 'EmbedTV'), image: channel.image || channel.logo_url || channel.logo || '', logo_url: channel.logo_url || channel.image || channel.logo || '', sourceUrl, source_url: channel.source_url || sourceUrl, url: channel.url || sourceUrl, embeds });
+    return ({ ...channel, source: channel.source || source, source_name: channel.source_name || (source === 'live-tv' ? REI_EMB_PROVIDER : 'EmbedTV'), image: channel.image || channel.logo_url || channel.logo || '', logo_url: channel.logo_url || channel.image || channel.logo || '', sourceUrl, source_url: channel.source_url || sourceUrl, url: channel.url || sourceUrl, embeds });
   };
   const enriched = data.map((channel) => normalizeChannel(channel, channel.source || 'embedtv'));
   const liveChannels = liveData.map((channel) => normalizeChannel(channel, 'live-tv'));
   const byChannelKey = new Map();
-  for (const channel of [...enriched, ...liveChannels, ...guirepoData]) {
+  for (const channel of [...enriched, ...liveChannels]) {
     const key = embedCanaisKey(channel.id || channel.name || channel.title);
     const previous = byChannelKey.get(key);
     if (!previous) { byChannelKey.set(key, channel); continue; }
@@ -1355,11 +1480,7 @@ async function getChannels(force = false) {
     const embeds = Array.isArray(channel.embeds) ? channel.embeds : [];
     return { ...channel, embeds: embeds.some((embed) => (typeof embed === 'string' ? embed : embed?.embed_url) === alternate.embed_url) ? embeds : [...embeds, alternate] };
   });
-  const existingIds = new Set(merged.map(channelId));
   const existingNames = new Set(merged.map((item) => normalizeText(item.name || item.title)));
-  const fallbacks = GLOBO_FALLBACK_CHANNELS.filter((channel) =>
-    !existingIds.has(channelId(channel)) && !existingNames.has(normalizeText(channel.name))
-  );
   const extraEmbedChannels = embedChannels.filter((channel) => !existingNames.has(normalizeText(channel.name))).map((channel) => ({
     id: `embedcanais-${slug(channel.slug || channel.name)}`,
     name: channel.name || channel.slug || 'Canal',
@@ -1367,7 +1488,7 @@ async function getChannels(force = false) {
     logo_url: channel.image,
     embeds: [{ provider: EMBED_CANAIS_PROVIDER, quality: 'FULL HD', embed_url: embedCanaisPlayerUrl(channel.href || channel.url || channel.sourceUrl || '').replace(/\/$/, '') }]
   }));
-  const channels = [...merged, ...fallbacks, ...extraEmbedChannels];
+  const channels = [...merged, ...extraEmbedChannels];
   cache.channels = { at: Date.now(), data: channels };
   cache.errors.channels = liveResult.errors.length
     ? 'API principal e upstream local de canais Rei dos Canais indisponíveis'
@@ -1382,22 +1503,13 @@ async function getEvents(force = false, status = null) {
     return (await getEvents(force)).filter((event) => eventStatus(event) === status);
   }
   if (!force && cache.events.data && Date.now() - cache.events.at < API_CACHE_MS) return cache.events.data;
-  const [result, guirepoResult] = await Promise.all([
-    fetchLiveItemsPrimaryThenLocal('/sports', '/sports', 'rei-events'),
-    getGuiRepoEvents().then((items) => ({ items, errors: [] })).catch((error) => {
-      sourceLog('guirepo-event-catalog-error', { message: String(error.message || error).slice(0, 120) });
-      return { items: [], errors: ['guirepo'] };
-    })
-  ]);
+  const result = await fetchLiveItemsPrimaryThenLocal('/sports', '/sports', 'apitv-events');
   if (!result.items.length && result.errors.length && cache.events.data?.length) {
     cache.errors.events = 'API principal e upstream local indisponíveis; exibindo cache anterior';
     sourceLog('rei-events-stale-cache', { count: cache.events.data.length });
     return cache.events.data;
   }
-  const data = [
-    ...result.items.map((event) => ({ ...event, source_name: event.source_name || 'Rei dos Canais' })),
-    ...guirepoResult.items
-  ];
+  const data = result.items.map((event) => ({ ...event, source_name: event.source_name || 'Rei dos Canais' }));
   cache.events = { at: Date.now(), data };
   cache.errors.events = result.errors.length && !data.length ? 'API principal e upstream local indisponíveis' : null;
   return data;
@@ -1405,7 +1517,7 @@ async function getEvents(force = false, status = null) {
 
 async function safeChannels() {
   try { return await getChannels(); }
-  catch (error) { cache.errors.channels = error.message; return cache.channels.data || [...GLOBO_FALLBACK_CHANNELS]; }
+  catch (error) { cache.errors.channels = error.message; return cache.channels.data || []; }
 }
 
 async function safeEvents(status = null) {
@@ -1534,7 +1646,28 @@ async function getItem(type, id) {
     return (await getGuiRepoEvents()).find((item) => guirepoEventId(item) === id) || null;
   }
   if (String(id).startsWith(CHANNEL_PREFIX)) {
-    return (await safeChannels()).find((item) => channelId(item) === id) || null;
+    const item = (await safeChannels()).find((entry) => channelId(entry) === id) || null;
+    if (!item) return null;
+    // A API live pode trazer um player antigo (playerembcanais.com). O
+    // catálogo Embed Canais da própria API contém a URL canônica do provedor;
+    // adicioná-la aqui permite capturar o HLS sem criar outro catálogo nem
+    // devolver a página HTML ao Stremio.
+    try {
+      const wanted = embedCanaisKey(item.id || item.slug || item.name || item.title);
+      const embedMatch = (await getEmbedCanaisChannels()).find((entry) =>
+        embedCanaisKey(entry.slug || entry.id || entry.name || entry.title) === wanted ||
+        embedCanaisKey(entry.name || entry.title) === embedCanaisKey(item.name || item.title)
+      );
+      const embedUrl = embedMatch && (embedMatch.sourceUrl || embedMatch.source_url || embedMatch.url || embedMatch.href);
+      if (embedUrl && !item.embeds?.some((entry) => String(entry?.embed_url || entry?.url || '') === embedUrl)) {
+        item.embeds = [...(Array.isArray(item.embeds) ? item.embeds : []), {
+          provider: 'Embed Canais', source_name: 'Embed Canais', quality: 'FULL HD', embed_url: embedUrl
+        }];
+      }
+    } catch (error) {
+      sourceLog('embedcanais-main-merge-error', { id, message: error.message });
+    }
+    return item;
   }
   if (String(id).startsWith(EVENT_PREFIX)) {
     return (await safeEvents()).find((item) => eventId(item) === id) || null;
@@ -1992,7 +2125,7 @@ async function captureAllPlaybackOptions(item, itemKey, timeoutMs = CAPTURE_TIME
   }));
   const unique = new Map();
   for (const stream of resolved.flat().filter(Boolean)) {
-    const key = `${stream.url}\u0000${stream.referer || ''}`;
+    const key = `${stream.url}\u0000${stream.referer || ''}\u0000${String(stream.label || '').trim().toLowerCase()}`;
     if (!unique.has(key)) unique.set(key, stream);
   }
   const streams = [...unique.values()];
@@ -2104,7 +2237,7 @@ function youtubeVideoId(value) {
 async function streams(type, id, refreshedEmbedTv = false, deadlineAt = null) {
   const isEmbedTvRequest = String(id).startsWith(EMBEDTV_CHANNEL_PREFIX) || String(id).startsWith(EMBEDTV_EVENT_PREFIX);
   if (!isEmbedTvRequest) return streamsInternal(type, id, refreshedEmbedTv, null);
-  const requestDeadlineAt = Number(deadlineAt) || Date.now() + EMBEDTV_API_TIMEOUT_MS;
+  const requestDeadlineAt = Number(deadlineAt) || Date.now() + EMBEDTV_STREAM_DEADLINE_MS;
   return withTimeout(
     streamsInternal(type, id, refreshedEmbedTv, requestDeadlineAt),
     Math.max(1, requestDeadlineAt - Date.now()),
@@ -2125,27 +2258,78 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   const key = String(item.id || item.slug || item.name || item.title || '');
   const isReiItem = String(id).startsWith(CHANNEL_PREFIX) || String(id).startsWith(EVENT_PREFIX);
   const candidates = streamCandidates(item);
+  if (String(id).startsWith(CHANNEL_PREFIX)) {
+    try {
+      const apiChannelId = String(item.id || '').replace(/^iracematv_channel_/, '') || String(id).replace(/^iracematv_channel_/, '');
+      const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/channels/${encodeURIComponent(apiChannelId)}/streams`, { referer: EMBED_CANAIS_HOME }), Math.min(CAPTURE_TIMEOUT_MS, 12000), null);
+      const apiStreams = toArrayPayload(apiPayload) || [];
+      const directApiStreams = apiStreams.filter((value) => {
+        const url = value?.url || value?.stream_url || value?.hls_url;
+        return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || value?.type === 'hls' || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
+      });
+      if (directApiStreams.length) {
+        return { streams: directApiStreams.map((value, index) => {
+          const url = value.url || value.stream_url || value.hls_url;
+          const label = String(value.label || value.provider || `TV ${index + 1}`).replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
+          const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
+          const referer = value.referer || value.referrer || '';
+          if (referer) { request.Referer = referer; const origin = originOf(referer); if (origin) request.Origin = origin; }
+          return { name: `📺 ${label}`, title: ['IracemaTV', `Canal • ${item.name || item.title || apiChannelId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'), url, type: 'hls', behaviorHints: { notWebReady: true, proxyHeaders: { request } } };
+        }) };
+      }
+    } catch (error) { sourceLog('api-provider-streams-error', { id, message: error.message }); }
+  }
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-lookup', { id, candidateCount: candidates.length, labels: candidates.map((candidate) => candidate.label || ''), isReiItem });
   if (String(id).startsWith(EMBEDTV_CHANNEL_PREFIX)) {
     const localDirectUrl = embedTvLocalDirectUrlFor(item);
     const errorTxtUrl = [item.errorTxtUrl, item.error_txt_url, item.errorTxt, item.sourceUrl, item.source_url]
       .find((candidate) => isEmbedTvHlsSourceUrl(candidate));
     if (errorTxtUrl) {
-      sourceLog('embedtv-error-txt-direct-selected', { id, channelId: item.id, mode: 'apitv-error-txt' });
+      const sourceReferer = item.sourceUrl || EMBEDTV_SOURCE_REFERER;
+      // Não validar a URL a partir do sandbox. Os hosts de EmbedTV podem
+      // responder 403/404 ao IP do servidor, embora liberem o usuário final.
+      // A APITV já marcou este endereço como captura HLS; o proxy interno
+      // preserva os cabeçalhos exigidos sem expor uma página externa.
+      sourceLog('embedtv-error-txt-direct-selected', { id, channelId: item.id, mode: 'apitv-error-txt-proxy' });
       const request = {
         'User-Agent': DEFAULT_UA,
         Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
-        Referer: item.sourceUrl || EMBEDTV_SOURCE_REFERER
+        Referer: sourceReferer
       };
-      const origin = originOf(request.Referer);
+      const origin = originOf(sourceReferer);
       if (origin) request.Origin = origin;
+      const proxiedUrl = `${addonPublicBaseUrl()}/rei-direct.m3u8?source=${encodeURIComponent(encodeBase64Url(errorTxtUrl))}&referer=${encodeURIComponent(encodeBase64Url(sourceReferer))}`;
       return { streams: [{
-        name: '📡 EmbedTV • ao vivo',
+        name: '📡 EmbedTV • HLS',
         title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • EmbedTV', 'Ao Vivo'].join('\n'),
-        url: errorTxtUrl,
+        url: proxiedUrl,
         type: 'hls',
         behaviorHints: { notWebReady: true, proxyHeaders: { request } }
       }] };
+    }
+    // O domínio ebtv*.lat está bloqueado pelo Cloudflare e o JSON local é um
+    // retrato antigo; antes de tentar esses links, procura o canal no Rei.
+    if (reiPremiumFallbackPage(item)) {
+      const reiRemainingMs = requestDeadlineAt ? requestDeadlineAt - Date.now() : REI_PREMIUM_FALLBACK_TIMEOUT_MS;
+      if (reiRemainingMs > 1500) {
+        const reiCaptured = await captureReiPremiumFallback(item, `${id}-rei`, Math.min(reiRemainingMs, REI_PREMIUM_FALLBACK_TIMEOUT_MS));
+        if (reiCaptured) {
+          const request = {
+            'User-Agent': reiCaptured.userAgent || DEFAULT_UA,
+            Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
+          };
+          if (reiCaptured.referer) request.Referer = reiCaptured.referer;
+          const origin = reiCaptured.origin || originOf(reiCaptured.referer);
+          if (origin) request.Origin = origin;
+          return { streams: [{
+            name: '📡 Rei dos Canais • ao vivo',
+            title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, 'Provedor • Rei dos Canais', 'Ao Vivo'].join('\n'),
+            url: reiCaptured.url,
+            ...( /\.m3u8(?:$|[?#])/i.test(reiCaptured.url) ? { type: 'hls' } : {}),
+            behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+          }] };
+        }
+      }
     }
     if (item.__embedTvLocalFallback && localDirectUrl) {
       return embedTvLocalFileStream(id, item, localDirectUrl, 'api-unavailable');
@@ -2369,8 +2553,32 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   }
   if (candidates.length) {
     const captured = await withTimeout(captureAllPlaybackOptions(item, id), CAPTURE_TIMEOUT_MS, []);
+    let apiProviderOptions = [];
+    if (String(id).startsWith(CHANNEL_PREFIX) || item.source === 'live-tv' || item.guirepoId || item.providerSources) {
+      try {
+        const apiChannelId = String(item.id || '').replace(/^iracematv_channel_/, '') || String(id).replace(/^iracematv_channel_/, '');
+        const apiPayload = await withTimeout(
+          fetchJsonFromBase(API_BASE, `/channels/${encodeURIComponent(apiChannelId)}/streams`, { referer: EMBED_CANAIS_HOME }),
+          Math.min(CAPTURE_TIMEOUT_MS, 12000), null
+        );
+        const apiStreams = toArrayPayload(apiPayload) || [];
+        apiProviderOptions = apiStreams.filter((value) => {
+          const url = value?.url || value?.stream_url || value?.hls_url;
+          return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || value?.type === 'hls' || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
+        }).map((value) => ({
+          url: value.url || value.stream_url || value.hls_url,
+          referer: value.referer || value.referrer || '',
+          origin: originOf(value.referer || value.referrer || ''),
+          userAgent: DEFAULT_UA,
+          label: String(value.label || value.provider || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim(),
+          isEmbed: false
+        }));
+      } catch (error) {
+        sourceLog('api-provider-streams-error', { id, message: error.message });
+      }
+    }
     // O cliente precisa de mídia direta; páginas HTML do Rei não são streams.
-    const alternatives = captured.filter((option) => !option.isEmbed && isDirectPlaybackUrl(option.url) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')));
+    const alternatives = [...captured, ...apiProviderOptions].filter((option) => !option.isEmbed && (isDirectPlaybackUrl(option.url) || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(option.url))) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')));
     const playbackOptions = prioritizeEmbedCanais(alternatives);
     if (playbackOptions.length) {
       const streams = playbackOptions.map((option, index) => {
@@ -2427,7 +2635,35 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
     }] };
   }
 
-  const mainCatalogJsonFallback = embedTvMainCatalogJsonFallback(id, item);
+  // Canais que só existem no Embed Canais ficam sem player (Cloudflare 403).
+  // Se o mesmo slug existir no Rei dos Canais, usa o HLS de lá.
+  if (/^embedcanais-/i.test(String(item.id || ''))) {
+    const reiCaptured = await captureReiPremiumFallback(item, `${id}-rei`, REI_PREMIUM_FALLBACK_TIMEOUT_MS);
+    if (reiCaptured) {
+      const request = {
+        'User-Agent': reiCaptured.userAgent || DEFAULT_UA,
+        Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*'
+      };
+      if (reiCaptured.referer) request.Referer = reiCaptured.referer;
+      const origin = reiCaptured.origin || originOf(reiCaptured.referer);
+      if (origin) request.Origin = origin;
+      const convertedUrl = reiProxyUrl(reiCaptured);
+      sourceLog('live-playback-stream-selected', {
+        id, label: 'Rei dos Canais • ao vivo', capturedUrl: reiCaptured.url,
+        returnedUrl: convertedUrl || reiCaptured.url,
+        mode: convertedUrl ? 'rei-hls-proxy' : 'direct', referer: reiCaptured.referer || ''
+      });
+      return { streams: [{
+        name: '📡 Rei dos Canais • ao vivo',
+        title: ['IracemaTV', `Canal • ${item.name || item.title || 'Canal'}`, item.epg?.current?.title ? `Agora • ${item.epg.current.title}` : '', 'Provedor • Rei dos Canais', 'Ao Vivo'].filter(Boolean).join('\n'),
+        url: convertedUrl || reiCaptured.url,
+        ...(convertedUrl || /\.m3u8(?:$|[?#])/i.test(reiCaptured.url) ? { type: 'hls' } : {}),
+        behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+      }] };
+    }
+  }
+
+  const mainCatalogJsonFallback = await embedTvMainCatalogJsonFallback(id, item);
   if (mainCatalogJsonFallback) return mainCatalogJsonFallback;
 
   if (isReiItem) {
@@ -8812,14 +9048,14 @@ function addonPublicBaseUrl() {
 function isAllowedReiMediaUrl(value) {
   try {
     const host = new URL(value).hostname.toLowerCase();
-    return /^((atlas\.mediastream\.best)|(asgard\.fastimg\.live)|(livestream\.st)|(p\d+\.tiktokcdn\.com))$/i.test(host);
+    return /^((atlas\.mediastream\.best)|(asgard\.fastimg\.live)|(livestream\.st)|(livestream\.pics)|(p\d+\.tiktokcdn\.com)|([a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat))$/i.test(host);
   } catch {
     return false;
   }
 }
 
 function isReiDirectProxyHost(value) {
-  try { return /^(?:livestream\.st|atlas\.mediastream\.best)$/i.test(new URL(value).hostname); }
+  try { return /^(?:livestream\.st|livestream\.pics|atlas\.mediastream\.best|[a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat)$/i.test(new URL(value).hostname); }
   catch { return false; }
 }
 
@@ -9197,7 +9433,7 @@ app.get('/rei-direct.m3u8', async (req, res) => {
         ...(sourceOrigin ? { Origin: sourceOrigin } : {}),
         ...( /^bytes=\d*-\d*(?:,\d*-\d*)*$/.test(range) ? { Range: range } : {})
       },
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout(30000)
     });
     if (!response.ok) throw new Error(`Fonte direta do Rei respondeu HTTP ${response.status}`);
     const contentType = response.headers.get('content-type') || '';
@@ -9304,6 +9540,22 @@ app.use((req, res, next) => {
     sourceLog('http', { method: req.method, path: pathName, source, status: res.statusCode, ms: Date.now() - startedAt });
   });
   next();
+});
+// O player do Stremio fecha conexões no meio da escrita (troca de canal,
+// seek, saída da tela). Sem um listener, o evento EPIPE no socket derruba o
+// processo inteiro e o addon some do ar.
+app.use((req, res, next) => {
+  req.socket?.on('error', (error) => {
+    sourceLog('socket-error', { path: String(req.path || '').split('?')[0], code: error?.code || '', message: String(error?.message || '').slice(0, 120) });
+  });
+  res.on('error', () => {});
+  next();
+});
+process.on('uncaughtException', (error) => {
+  sourceLog('process-uncaught-exception', { code: error?.code || '', message: String(error?.message || error).slice(0, 200) });
+});
+process.on('unhandledRejection', (reason) => {
+  sourceLog('process-unhandled-rejection', { message: String(reason?.message || reason).slice(0, 200) });
 });
 app.get('/manus-routes.json', (_req, res) => {
   res.type('application/json').sendFile(path.join(__dirname, 'manus-routes.json'));

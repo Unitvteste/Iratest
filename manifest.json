@@ -132,7 +132,6 @@
           "name": "genre",
           "isRequired": false,
           "options": [
-            "Canais | Jogos do Dia",
             "Canais | Variedades",
             "Canais | Filmes e Séries",
             "Canais | HBO",
@@ -319,32 +318,14 @@
     },
     {
       "type": "tv",
-      "id": "iracematv_guirepo",
-      "name": "IracemaTV • TV 2",
-      "extra": [
-        { "name": "search", "isRequired": false },
-        {
-          "name": "genre",
-          "isRequired": false,
-          "options": [
-            "Esportes",
-            "TV Aberta",
-            "Filmes e Séries",
-            "Infantil",
-            "Notícias",
-            "Documentários",
-            "Variedades",
-            "Religiosos",
-            "Músicas"
-          ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
       "id": "iracematv_guirepo_events",
       "name": "IracemaTV • Jogos ao Vivo",
-      "extra": [{ "name": "search", "isRequired": false }]
+      "extra": [
+        {
+          "name": "search",
+          "isRequired": false
+        }
+      ]
     },
     {
       "type": "movie",
