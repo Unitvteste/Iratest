@@ -9064,14 +9064,14 @@ function addonPublicBaseUrl() {
 function isAllowedReiMediaUrl(value) {
   try {
     const host = new URL(value).hostname.toLowerCase();
-    return /^((atlas\.mediastream\.best)|(asgard\.fastimg\.live)|(livestream\.st)|(livestream\.pics)|(p\d+\.tiktokcdn\.com)|([a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat))$/i.test(host);
+    return /^((atlas\.mediastream\.best)|(asgard\.fastimg\.live)|(livestream\.st)|(livestream\.pics)|(p\d+\.tiktokcdn\.com)|([a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat)|([a-z0-9-]+\.bombrilhoso\.lat))$/i.test(host);
   } catch {
     return false;
   }
 }
 
 function isReiDirectProxyHost(value) {
-  try { return /^(?:livestream\.st|livestream\.pics|atlas\.mediastream\.best|[a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat)$/i.test(new URL(value).hostname); }
+  try { return /^(?:livestream\.st|livestream\.pics|atlas\.mediastream\.best|[a-z0-9-]+\.sv-nl-07-cloudfront-net\.lat|[a-z0-9-]+\.bombrilhoso\.lat)$/i.test(new URL(value).hostname); }
   catch { return false; }
 }
 
