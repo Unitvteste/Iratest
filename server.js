@@ -2258,25 +2258,39 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   const key = String(item.id || item.slug || item.name || item.title || '');
   const isReiItem = String(id).startsWith(CHANNEL_PREFIX) || String(id).startsWith(EVENT_PREFIX);
   const candidates = streamCandidates(item);
+  if (String(id).startsWith(EVENT_PREFIX)) {
+    try {
+      const apiEventId = String(item.id || '').trim() || String(id).replace(/^iracematv_event_/, '');
+      const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/sports/${encodeURIComponent(apiEventId)}/streams`, { referer: API_BASE }), Math.min(CAPTURE_TIMEOUT_MS, 12000), null);
+      const apiStreams = toArrayPayload(apiPayload) || [];
+      const directApiStreams = apiStreams.filter((value) => {
+        const url = value?.url || value?.stream_url || value?.hls_url;
+        return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
+      });
+      if (directApiStreams.length) {
+        sourceLog('rei-event-api-streams', { id, count: directApiStreams.length });
+        return { streams: directApiStreams.map((value, index) => {
+          const url = value.url || value.stream_url || value.hls_url;
+          const label = String(value.label || value.provider || `Rei dos Canais ${index + 1}`).replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
+          const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
+          const referer = value.referer || value.referrer || '';
+          if (referer) { request.Referer = referer; const origin = originOf(referer); if (origin) request.Origin = origin; }
+          return { name: `📺 ${label}`, title: ['IracemaTV', `Evento • ${item.title || item.name || apiEventId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'), url, type: 'hls', behaviorHints: { notWebReady: true, proxyHeaders: { request } } };
+        }) };
+      }
+    } catch (error) { sourceLog('rei-event-api-streams-error', { id, message: error.message }); }
+  }
   if (String(id).startsWith(CHANNEL_PREFIX)) {
     try {
       const apiChannelId = String(item.id || '').replace(/^iracematv_channel_/, '') || String(id).replace(/^iracematv_channel_/, '');
-      const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/channels/${encodeURIComponent(apiChannelId)}/streams`, { referer: EMBED_CANAIS_HOME }), Math.min(CAPTURE_TIMEOUT_MS, 12000), null);
+      const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/channels/${encodeURIComponent(apiChannelId)}/streams`, { referer: EMBED_CANAIS_HOME }), Math.min(CAPTURE_TIMEOUT_MS, 25000), null);
       const apiStreams = toArrayPayload(apiPayload) || [];
       const directApiStreams = apiStreams.filter((value) => {
         const url = value?.url || value?.stream_url || value?.hls_url;
         return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || value?.type === 'hls' || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
       });
-      if (directApiStreams.length) {
-        return { streams: directApiStreams.map((value, index) => {
-          const url = value.url || value.stream_url || value.hls_url;
-          const label = String(value.label || value.provider || `TV ${index + 1}`).replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
-          const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
-          const referer = value.referer || value.referrer || '';
-          if (referer) { request.Referer = referer; const origin = originOf(referer); if (origin) request.Origin = origin; }
-          return { name: `📺 ${label}`, title: ['IracemaTV', `Canal • ${item.name || item.title || apiChannelId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'), url, type: 'hls', behaviorHints: { notWebReady: true, proxyHeaders: { request } } };
-        }) };
-      }
+      // Não retornar aqui: a lista final abaixo mescla os HLS da APITV com
+      // BRFlix, Embed Canais e demais fontes válidas do mesmo canal.
     } catch (error) { sourceLog('api-provider-streams-error', { id, message: error.message }); }
   }
   if (String(id).startsWith(EVENT_PREFIX)) sourceLog('rei-event-stream-lookup', { id, candidateCount: candidates.length, labels: candidates.map((candidate) => candidate.label || ''), isReiItem });
@@ -2559,7 +2573,7 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
         const apiChannelId = String(item.id || '').replace(/^iracematv_channel_/, '') || String(id).replace(/^iracematv_channel_/, '');
         const apiPayload = await withTimeout(
           fetchJsonFromBase(API_BASE, `/channels/${encodeURIComponent(apiChannelId)}/streams`, { referer: EMBED_CANAIS_HOME }),
-          Math.min(CAPTURE_TIMEOUT_MS, 12000), null
+          Math.min(CAPTURE_TIMEOUT_MS, 25000), null
         );
         const apiStreams = toArrayPayload(apiPayload) || [];
         apiProviderOptions = apiStreams.filter((value) => {
@@ -2570,7 +2584,9 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
           referer: value.referer || value.referrer || '',
           origin: originOf(value.referer || value.referrer || ''),
           userAgent: DEFAULT_UA,
-          label: String(value.label || value.provider || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim(),
+          label: String(value.label || value.provider || 'TV')
+            .replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim()
+            .replace(/Rei dos Embeds|Rei Emb/i, 'Rei dos Canais'),
           isEmbed: false
         }));
       } catch (error) {
