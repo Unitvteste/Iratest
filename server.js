@@ -545,6 +545,8 @@ const net = require('node:net');
 const APITV_BASE = (CONFIG.APITV_API_BASE || process.env.APITV_API_BASE || 'https://apitvaddon-production.up.railway.app/api/v1').replace(/\/$/, '');
 const API_BASE = (CONFIG.LIVE_TV_API_BASE || APITV_BASE).replace(/\/$/, '');
 const LIVE_TV_FALLBACK_BASE = String(CONFIG.LIVE_TV_FALLBACK_BASE || '').replace(/\/$/, '');
+const GUIREPO_WORKER_BASE = String(CONFIG.GUIREPO_WORKER_BASE || process.env.GUIREPO_WORKER_BASE || 'https://guirepo-tv-addon.guirepo.workers.dev').replace(/\/$/, '');
+const GUIREPO_WORKER_TIMEOUT_MS = boundedInt(CONFIG.GUIREPO_WORKER_TIMEOUT_MS, 25000, 5000, 30000);
 const EMBED_CANAIS_HOME = (CONFIG.EMBED_CANAIS_HOME || 'https://embedcanais.online/').replace(/\/$/, '/');
 const EMBED_CANAIS_TIMEOUT_MS = boundedInt(CONFIG.EMBED_CANAIS_TIMEOUT_MS, 25000, 3000, 25000);
 const EMBED_CANAIS_PROVIDER = 'Emb Canais';
@@ -650,6 +652,36 @@ function guirepoCategoryName(channel) {
     ...(Array.isArray(channel?.categories) ? channel.categories : [])]
     .map((value) => String(value || '').trim()).filter(Boolean);
   return values[0] || 'Variedades';
+}
+
+async function fetchGuiRepoWorker(endpoint) {
+  return fetchJsonFromBase(GUIREPO_WORKER_BASE, endpoint, {
+    Referer: `${GUIREPO_WORKER_BASE}/manifest.json`,
+    Accept: 'application/json'
+  }, GUIREPO_WORKER_TIMEOUT_MS);
+}
+
+function guiRepoWorkerMeta(item, kind = 'channel') {
+  const id = String(item?.id || '').replace(/^guirepo-/, '');
+  const description = String(item?.description || '');
+  const providerNames = [...new Set((description.match(/(?:Agendas?|Provedores?|Fontes)[^\n.]*/gi) || [])
+    .flatMap((value) => value.split(/[,;|]/).map((part) => part.replace(/^(?:Agendas?|Provedores?|Fontes)\s*:\s*/i, '').trim()))
+    .filter(Boolean))];
+  const category = String(item?.genre || item?.category || item?.type || (kind === 'event' ? 'Esportes' : 'Variedades'));
+  return {
+    ...item,
+    id,
+    __guirepo: true,
+    __guirepoId: id,
+    source: 'guirepo-worker',
+    source_name: providerNames[0] || (kind === 'event' ? 'Jogos ao Vivo' : 'TV ao vivo'),
+    image: item.image || item.logo || item.poster || '',
+    logo_url: item.logo || item.image || item.poster || '',
+    category,
+    categoryName: category,
+    categoryNames: [category],
+    providerNames
+  };
 }
 
 function isDirectM3u8(value) {
@@ -1356,16 +1388,26 @@ function addGloboAlternates(channel) {
 async function getGuiRepoChannels(force = false) {
   const cached = cache.guirepo.channels;
   if (!force && cached.data && Date.now() - cached.at < API_CACHE_MS) return cached.data;
-  const payload = await fetchJson('/channels?source=guirepo&limit=500');
-  const items = toArrayPayload(payload) || [];
+  let items = [];
+  try {
+    for (let skip = 0; skip <= 1000; skip += 100) {
+      const payload = await fetchGuiRepoWorker(`/catalog/channel/grtv-canais.json${skip ? `?skip=${skip}` : ''}`);
+      const page = Array.isArray(payload?.metas) ? payload.metas : (toArrayPayload(payload) || []);
+      items.push(...page);
+      if (page.length < 100) break;
+    }
+  } catch (error) {
+    sourceLog('guirepo-worker-channel-error', { message: String(error.message || error).slice(0, 160) });
+    const payload = await fetchJson('/channels?source=guirepo&limit=500');
+    items = toArrayPayload(payload) || [];
+  }
   const channels = items.filter((item) => item && item.id).map((item) => ({
-    ...item,
-    __guirepo: true,
+    ...guiRepoWorkerMeta(item),
     // A API pode devolver o ID público `guirepo-grtv:ch:*` ou o ID interno
     // `grtv:ch:*`; ambos precisam gerar o mesmo id do catálogo.
     __guirepoId: String(item.__guirepoId || item.guirepoId || item.id).replace(/^guirepo-/, ''),
     source: 'guirepo',
-    source_name: 'GuiRepo TV',
+    source_name: item.source_name || 'TV ao vivo',
     image: item.image || item.logo_url || item.logo || '',
     logo_url: item.logo_url || item.image || item.logo || '',
     category: guirepoCategoryName(item),
@@ -1380,12 +1422,18 @@ async function getGuiRepoChannels(force = false) {
 async function getGuiRepoEvents(force = false) {
   const cached = cache.guirepo.events;
   if (!force && cached.data && Date.now() - cached.at < API_CACHE_MS) return cached.data;
-  const payload = await fetchJson('/sports?source=guirepo');
-  const items = toArrayPayload(payload) || [];
+  let items = [];
+  try {
+    const payload = await fetchGuiRepoWorker('/catalog/channel/grtv-agenda.json');
+    items = Array.isArray(payload?.metas) ? payload.metas : (toArrayPayload(payload) || []);
+  } catch (error) {
+    sourceLog('guirepo-worker-event-error', { message: String(error.message || error).slice(0, 160) });
+    const payload = await fetchJson('/sports?source=guirepo');
+    items = toArrayPayload(payload) || [];
+  }
   const events = items.filter((item) => item && item.id).map((item) => ({
-    ...item,
-    __guirepo: true,
-    __guirepoId: String(item.id),
+    ...guiRepoWorkerMeta(item, 'event'),
+    __guirepoId: String(item.id).replace(/^guirepo-/, ''),
     source: 'guirepo',
     source_name: 'Jogos ao Vivo'
   }));
@@ -1397,29 +1445,38 @@ async function getGuiRepoEvents(force = false) {
 async function getGuiRepoStreams(item, event = false) {
   const rawId = item?.__guirepoId || item?.id;
   if (!rawId) return { streams: [] };
-  const route = event ? 'sports' : 'channels';
-  const payload = await fetchJson(`/${route}/${encodeURIComponent(String(rawId))}/streams`);
-  const values = toArrayPayload(payload) || [];
+  let values = [];
+  try {
+    const payload = await fetchGuiRepoWorker(`/stream/channel/${encodeURIComponent(String(rawId))}.json`);
+    values = Array.isArray(payload?.streams) ? payload.streams : (toArrayPayload(payload) || []);
+  } catch (error) {
+    sourceLog('guirepo-worker-stream-error', { id: rawId, message: String(error.message || error).slice(0, 160) });
+    const route = event ? 'sports' : 'channels';
+    const payload = await fetchJson(`/${route}/${encodeURIComponent(String(rawId))}/streams`);
+    values = toArrayPayload(payload) || [];
+  }
   const streams = values.filter((value) => value && (value.url || value.stream_url || value.hls_url)).map((value, index) => {
     const url = value.url || value.stream_url || value.hls_url;
     const referer = value.referer || value.referrer || '';
-    const provider = String(value.source || item.source_name || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim() || 'TV';
+    const provider = String(value.name || value.source || value.provider || item.source_name || 'TV').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').replace(/^GuiRepo TV\s*•?\s*/i, '').trim() || 'TV';
     const cleanLabel = String(value.label || '').replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
-    const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, video/*, */*', ...(value.headers && typeof value.headers === 'object' ? value.headers : {}) };
+    const workerRequest = value.behaviorHints?.proxyHeaders?.request || {};
+    const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, video/*, */*', ...workerRequest, ...(value.headers && typeof value.headers === 'object' ? value.headers : {}) };
     if (referer) request.Referer = referer;
     const origin = originOf(referer);
     if (origin) request.Origin = origin;
-    const convertedUrl = reiProxyUrl({ url, referer });
+    const convertedUrl = /^https?:\/\/guirepo-tv-addon\.guirepo\.workers\.dev\//i.test(url) ? url : (reiProxyUrl({ url, referer }) || url);
     return {
       name: `📡 ${cleanLabel || provider}${index ? ` ${index + 1}` : ''}`,
       title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'Canal')}`, `Provedor • ${provider}`, 'Ao vivo'].join('\n'),
       url: convertedUrl || url,
-      ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) || /(?:__index|error)\.txt(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
-      behaviorHints: { notWebReady: true, ...(Object.keys(request).length > 2 ? { proxyHeaders: { request } } : {}) }
+      type: value.type || (/\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls'),
+      behaviorHints: { notWebReady: true, ...(Object.keys(request).length ? { proxyHeaders: { request } } : {}) }
     };
-  });
-  sourceLog('guirepo-streams', { id: rawId, event, count: streams.length });
-  return { streams };
+  }).filter((stream) => /^https?:\/\//i.test(stream.url) && !/\/embed(?:\.html?)?(?:[/?#]|$)|playerembcanais\.com/i.test(stream.url));
+  const unique = [...new Map(streams.map((stream) => [`${stream.url}\u0000${stream.name}`, stream])).values()];
+  sourceLog('guirepo-streams', { id: rawId, event, count: unique.length });
+  return { streams: unique };
 }
 
 async function getChannels(force = false) {
@@ -1455,6 +1512,13 @@ async function getChannels(force = false) {
     }) });
   }
   const mergedSources = [...byChannelKey.values()];
+  let workerChannels = [];
+  try {
+    workerChannels = await getGuiRepoChannels();
+    sourceLog('guirepo-main-catalog-merge', { count: workerChannels.length });
+  } catch (error) {
+    sourceLog('guirepo-main-catalog-error', { message: String(error.message || error).slice(0, 160) });
+  }
   let embedChannels = [];
   try {
     embedChannels = await getEmbedCanaisChannels();
@@ -1489,7 +1553,8 @@ async function getChannels(force = false) {
     logo_url: channel.image,
     embeds: [{ provider: EMBED_CANAIS_PROVIDER, quality: 'FULL HD', embed_url: embedCanaisPlayerUrl(channel.href || channel.url || channel.sourceUrl || '').replace(/\/$/, '') }]
   }));
-  const channels = [...merged, ...extraEmbedChannels];
+  const existingIds = new Set(merged.map((channel) => String(channel.id || '')));
+  const channels = [...merged, ...extraEmbedChannels, ...workerChannels.filter((channel) => !existingIds.has(String(channel.id || '')))];
   cache.channels = { at: Date.now(), data: channels };
   cache.errors.channels = liveResult.errors.length
     ? 'API principal e upstream local de canais Rei dos Canais indisponíveis'
@@ -2260,6 +2325,32 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   const isReiItem = String(id).startsWith(CHANNEL_PREFIX) || String(id).startsWith(EVENT_PREFIX);
   const candidates = streamCandidates(item);
   if (String(id).startsWith(EVENT_PREFIX)) {
+    try {
+      sourceLog('rei-event-direct-capture-first', { id, candidateCount: candidates.length });
+      const directFirst = prioritizeEmbedCanais(
+        (await withTimeout(captureAllPlaybackOptions(item, id, EVENT_CAPTURE_TIMEOUT_MS), EVENT_CAPTURE_TIMEOUT_MS + 250, []))
+          .filter((option) => !option.isEmbed && isDirectPlaybackUrl(option.url) && !/rei\s*emb.*mirror\s*2/i.test(String(option.label || '')))
+      );
+      if (directFirst.length) {
+        return { streams: directFirst.map((option, index) => {
+          const request = { 'User-Agent': option.userAgent || DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
+          if (option.referer) request.Referer = option.referer;
+          const origin = option.origin || originOf(option.referer);
+          if (origin) request.Origin = origin;
+          const label = option.label || `Rei dos Canais ${index + 1}`;
+          const convertedUrl = reiProxyUrl(option);
+          return {
+            name: `📺 ${label}`,
+            title: ['IracemaTV', `Evento • ${item.title || item.name || 'Evento'}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'),
+            url: convertedUrl || option.url,
+            type: 'hls',
+            behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+          };
+        }) };
+      }
+    } catch (error) {
+      sourceLog('rei-event-direct-capture-first-error', { id, message: String(error.message || error).slice(0, 160) });
+    }
     try {
       const apiEventId = String(item.id || '').trim() || String(id).replace(/^iracematv_event_/, '');
       const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/sports/${encodeURIComponent(apiEventId)}/streams`, { referer: API_BASE }), Math.min(CAPTURE_TIMEOUT_MS, 12000), null);
