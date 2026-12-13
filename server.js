@@ -1409,11 +1409,12 @@ async function getGuiRepoStreams(item, event = false) {
     if (referer) request.Referer = referer;
     const origin = originOf(referer);
     if (origin) request.Origin = origin;
+    const convertedUrl = reiProxyUrl({ url, referer });
     return {
       name: `📡 ${cleanLabel || provider}${index ? ` ${index + 1}` : ''}`,
       title: ['IracemaTV', `${event ? 'Evento' : 'Canal'} • ${item.name || item.title || (event ? 'Jogo' : 'Canal')}`, `Provedor • ${provider}`, 'Ao vivo'].join('\n'),
-      url,
-      ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
+      url: convertedUrl || url,
+      ...( /\.(?:m3u8|mpd)(?:$|[?#])/i.test(url) || /(?:__index|error)\.txt(?:$|[?#])/i.test(url) ? { type: /\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'hls' } : {}),
       behaviorHints: { notWebReady: true, ...(Object.keys(request).length > 2 ? { proxyHeaders: { request } } : {}) }
     };
   });
@@ -2275,7 +2276,18 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
           const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
           const referer = value.referer || value.referrer || '';
           if (referer) { request.Referer = referer; const origin = originOf(referer); if (origin) request.Origin = origin; }
-          return { name: `📺 ${label}`, title: ['IracemaTV', `Evento • ${item.title || item.name || apiEventId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'), url, type: 'hls', behaviorHints: { notWebReady: true, proxyHeaders: { request } } };
+          // A API pode retornar tanto um HLS final quanto uma playlist
+          // intermediária __index.txt. A segunda não pode ser entregue
+          // diretamente ao Stremio: ela precisa do proxy Rei, que reescreve
+          // variantes e segmentos preservando Referer/Origin.
+          const convertedUrl = reiProxyUrl({ url, referer });
+          return {
+            name: `📺 ${label}`,
+            title: ['IracemaTV', `Evento • ${item.title || item.name || apiEventId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'),
+            url: convertedUrl || url,
+            type: 'hls',
+            behaviorHints: { notWebReady: true, proxyHeaders: { request } }
+          };
         }) };
       }
     } catch (error) { sourceLog('rei-event-api-streams-error', { id, message: error.message }); }
@@ -9310,6 +9322,16 @@ async function buildReiHlsJob(sourceUrl, referer) {
 
 function reiProxyUrl(option, publicBaseUrl = '') {
   if (!isAllowedReiMediaUrl(option?.url)) return null;
+  // Os links index.m3u8 do Rei já são playlists finais e funcionavam
+  // diretamente no cliente. Não os encapsular em outro proxy: isso evita
+  // buffer infinito quando o servidor exige o token e a sessão originais.
+  try {
+    const native = new URL(option.url);
+    if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(native.pathname + native.search) &&
+        /^(?:livestream\.st|livestream\.pics|atlas\.mediastream\.best)$/i.test(native.hostname)) {
+      return option.url;
+    }
+  } catch { /* continua para o proxy interno */ }
   const base = normalizePublicBaseUrl(publicBaseUrl) || addonPublicBaseUrl();
   if (!base) {
     sourceLog('rei-hls-proxy-unavailable', { url: option.url, reason: 'addon-public-base-not-detected' });
