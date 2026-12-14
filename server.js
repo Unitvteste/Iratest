@@ -2260,37 +2260,10 @@ async function streamsInternal(type, id, refreshedEmbedTv = false, requestDeadli
   const isReiItem = String(id).startsWith(CHANNEL_PREFIX) || String(id).startsWith(EVENT_PREFIX);
   const candidates = streamCandidates(item);
   if (String(id).startsWith(EVENT_PREFIX)) {
-    try {
-      const apiEventId = String(item.id || '').trim() || String(id).replace(/^iracematv_event_/, '');
-      const apiPayload = await withTimeout(fetchJsonFromBase(API_BASE, `/sports/${encodeURIComponent(apiEventId)}/streams`, { referer: API_BASE }), Math.min(CAPTURE_TIMEOUT_MS, 12000), null);
-      const apiStreams = toArrayPayload(apiPayload) || [];
-      const directApiStreams = apiStreams.filter((value) => {
-        const url = value?.url || value?.stream_url || value?.hls_url;
-        return /^https?:\/\//i.test(String(url || '')) && (isDirectPlaybackUrl(url) || /(?:__index\.txt|error\.txt)(?:[?#]|$)/i.test(String(url)));
-      });
-      if (directApiStreams.length) {
-        sourceLog('rei-event-api-streams', { id, count: directApiStreams.length });
-        return { streams: directApiStreams.map((value, index) => {
-          const url = value.url || value.stream_url || value.hls_url;
-          const label = String(value.label || value.provider || `Rei dos Canais ${index + 1}`).replace(/\s*-\s*Disponibilidade\s+nao\s+confirmada\s*$/i, '').trim();
-          const request = { 'User-Agent': DEFAULT_UA, Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*' };
-          const referer = value.referer || value.referrer || '';
-          if (referer) { request.Referer = referer; const origin = originOf(referer); if (origin) request.Origin = origin; }
-          // A API pode retornar tanto um HLS final quanto uma playlist
-          // intermediária __index.txt. A segunda não pode ser entregue
-          // diretamente ao Stremio: ela precisa do proxy Rei, que reescreve
-          // variantes e segmentos preservando Referer/Origin.
-          const convertedUrl = reiProxyUrl({ url, referer });
-          return {
-            name: `📺 ${label}`,
-            title: ['IracemaTV', `Evento • ${item.title || item.name || apiEventId}`, `Provedor • ${label}`, 'Ao Vivo'].join('\n'),
-            url: convertedUrl || url,
-            type: 'hls',
-            behaviorHints: { notWebReady: true, proxyHeaders: { request } }
-          };
-        }) };
-      }
-    } catch (error) { sourceLog('rei-event-api-streams-error', { id, message: error.message }); }
+    // /sports/{id}/streams é o resolvedor do GuiRepo, não do feed Rei dos
+    // Canais. Os eventos Rei já incluem os players em `embeds`; resolva-os
+    // pelo mesmo capturador de mídia direta usado no restante deste fluxo.
+    sourceLog('rei-event-embed-resolution', { id, candidateCount: candidates.length });
   }
   if (String(id).startsWith(CHANNEL_PREFIX)) {
     try {
