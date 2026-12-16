@@ -13,7 +13,7 @@
   "PROVIDER_SEARCH_PRIORITY": [
     "embedmovies",
     "playerflix",
-    "rivo",
+    "zapptv",
     "primeflix",
     "myembed",
     "megaembed",
@@ -27,7 +27,9 @@
     "filmeflix",
     "saimotv",
     "topfilmes",
-    "animezey"
+    "animezey",
+    "rivo",
+    "iframextv"
   ],
   "XTREAM_SEARCH_PRIORITY": [
     "cerejadoce",
