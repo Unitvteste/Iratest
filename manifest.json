@@ -280,33 +280,6 @@
     },
     {
       "type": "tv",
-      "id": "iracematv_embedtv",
-      "name": "IracemaTV • TV",
-      "extra": [
-        {
-          "name": "search",
-          "isRequired": false
-        },
-        {
-          "name": "genre",
-          "isRequired": false,
-          "options": [
-            "Esportes",
-            "Infantil",
-            "Documentarios",
-            "Filmes e Séries",
-            "Noticias",
-            "Abertos",
-            "Variedades",
-            "Portugal",
-            "A Fazenda 18",
-            "Canais 24h"
-          ]
-        }
-      ]
-    },
-    {
-      "type": "tv",
       "id": "iracematv_agenda",
       "name": "IracemaTV • Agenda esportiva",
       "extra": [

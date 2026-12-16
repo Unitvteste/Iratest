@@ -2822,12 +2822,18 @@ const CHANNEL_XTREAM_TIMEOUT_MS = Math.min(positiveEnvNumber('CHANNEL_XTREAM_TIM
 const CHANNEL_EPG_TIMEOUT_MS = Number(CONFIG.CHANNEL_EPG_TIMEOUT_MS || 8000);
 const CHANNEL_M3U_TIMEOUT_MS = Math.min(positiveEnvNumber('CHANNEL_M3U_TIMEOUT_MS', 25000, 25000), 25000);
 const IMDB_M3U_TIMEOUT_MS = positiveEnvNumber('IMDB_M3U_TIMEOUT_MS', 25000, 25000);
-const XTREAM_EPG_SOURCES = XTREAM_SOURCES.slice(0, 1).map((source) => {
+// Preserva a fonte Xtream principal e adiciona o CLBTW, cujo XMLTV foi
+// validado e contém IDs de programação correspondentes aos canais locais.
+const XTREAM_EPG_PRIORITY_SOURCES = [
+  XTREAM_SOURCES[0],
+  XTREAM_SOURCES.find((source) => source.id === 'clbtw')
+].filter((source, index, list) => source && list.findIndex((candidate) => candidate.id === source.id) === index);
+const XTREAM_EPG_SOURCES = XTREAM_EPG_PRIORITY_SOURCES.map((source) => {
   const base = String(source.base || '').replace(/\/$/, '');
   return `${base}/xmltv.php?username=${encodeURIComponent(source.username)}&password=${encodeURIComponent(source.password)}`;
 });
 const EPG_SOURCES = [...new Set([...XTREAM_EPG_SOURCES, ...CONFIGURED_EPG_SOURCES])];
-const EPG_TIMEOUT_MS = positiveEnvNumber('EPG_TIMEOUT_MS', 10000, 15000);
+const EPG_TIMEOUT_MS = positiveEnvNumber('EPG_TIMEOUT_MS', 45000, 60000);
 const EPG_CACHE_TTL_MS = Number(CONFIG.EPG_CACHE_TTL_MS || 15 * 60 * 1000);
 
 const MGEB_STREAM_CACHE = new Map();
@@ -5588,7 +5594,7 @@ async function ensureEpg() {
     }));
     const valid = results.filter(Boolean);
     if (!valid.length) {
-      sourceLog('epg-unavailable', { configuredSources: sources.length });
+      sourceLog('epg-unavailable', { configuredSources: EPG_SOURCES.length });
       epgCache = { expiresAt: Date.now() + EPG_CACHE_TTL_MS, loading: null, source: '', channels: new Map(), programmes: new Map() };
       return epgCache;
     }
@@ -9295,9 +9301,8 @@ async function buildReiHlsJob(sourceUrl, referer) {
 
 function reiProxyUrl(option, publicBaseUrl = '') {
   if (!isAllowedReiMediaUrl(option?.url)) return null;
-  // Os links index.m3u8 do Rei já são playlists finais e funcionavam
-  // diretamente no cliente. Não os encapsular em outro proxy: isso evita
-  // buffer infinito quando o servidor exige o token e a sessão originais.
+  // Mantém playlists finais do Rei diretas: o host funciona no player do usuário;
+  // um proxy de staging no sandbox não deve converter seu 403 de egress em regra.
   try {
     const native = new URL(option.url);
     if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(native.pathname + native.search) &&
@@ -9645,6 +9650,7 @@ module.exports._test = {
     providerResolver: ProviderResolver._test,
     liveTv: LiveTv._test,
     prioritizeEmbedCanais,
+    reiProxyUrl,
     reiDirectProxy: {
       isAllowedSource: isAllowedReiDirectSource,
       rememberPlaylistResources: rememberReiDirectPlaylistResources,
