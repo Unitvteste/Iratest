@@ -2728,7 +2728,7 @@ async function runLocalFallbackWindows({ id, type, remainingBudget, providerSear
     attempts = attempt;
     sourceLog('local-fallback-stage-start', {
       id, type, attempt, maxAttempts: 2, budgetMs,
-      reason: 'Xtream e provedores hospedados concluíram sem streams', providerTasks, xtreamSources
+      reason: 'um ou mais grupos hospedados concluíram sem streams', providerTasks, xtreamSources
     });
     const [providerResult, xtreamResult] = await Promise.allSettled([
       typeof providerSearch === 'function' ? providerSearch(budgetMs, attempt) : Promise.resolve([]),
@@ -6088,61 +6088,121 @@ async function findM3uEntryForImdbId(type, id) {
   );
 }
 
-async function searchHostedXtream(type, id, result, idMatch, signal, timeoutMs) {
-  if (!XTREAM_API_BASE || isAnimeMetadata(result)) return [];
+async function searchHostedXtream(type, id, result, idMatch, signal, timeoutMs, fetchImpl = undiciFetch, apiBaseOverride = XTREAM_API_BASE) {
+  if (!apiBaseOverride || isAnimeMetadata(result)) return [];
   const startedAt = Date.now();
-  const request = hostedApiSignal(signal, timeoutMs);
-  try {
-    const response = await undiciFetch(`${XTREAM_API_BASE}/api/v1/streams/search`, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        tmdbId: String(result?.id || ''),
-        imdbId: String(id || '').match(/^tt\d+/i)?.[0] || '',
-        title: tmdbResultTitle(result),
-        mediaType: type === 'series' ? 'tv' : 'movie',
-        season: idMatch?.[1] ? Number(idMatch[1]) : null,
-        episode: idMatch?.[2] ? Number(idMatch[2]) : null,
-        sourceIds: XTREAM_SEARCH_PRIORITY_IDS
-      }),
-      signal: request.signal
-    });
-    const payload = await response.json().catch(() => null);
-    if (!response.ok) {
-      const error = new Error(`Xtream API HTTP ${response.status}${payload?.error ? `: ${String(payload.error).slice(0, 140)}` : ''}`);
-      error.statusCode = response.status;
-      error.failedSources = Array.isArray(payload?.failedSources) ? payload.failedSources : [];
-      error.failedSourceDetails = Array.isArray(payload?.failedSourceDetails) ? payload.failedSourceDetails : [];
-      throw error;
+  const timeoutBudgetMs = Math.max(1, Number(timeoutMs) || 25000);
+  const deadlineAt = startedAt + timeoutBudgetMs;
+  const apiBase = String(apiBaseOverride).replace(/\/+$/, '');
+  const requestBody = JSON.stringify({
+    tmdbId: String(result?.id || ''),
+    imdbId: String(id || '').match(/^tt\d+/i)?.[0] || '',
+    title: tmdbResultTitle(result),
+    mediaType: type === 'series' ? 'tv' : 'movie',
+    season: idMatch?.[1] ? Number(idMatch[1]) : null,
+    episode: idMatch?.[2] ? Number(idMatch[2]) : null,
+    sourceIds: XTREAM_SEARCH_PRIORITY_IDS
+  });
+  const streamsByUrl = new Map();
+  let latestPayload = null;
+  let statusCode = 0;
+  let attempts = 0;
+  let retryError = '';
+
+  while (attempts < 2 && !signal?.aborted) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) break;
+    const request = hostedApiSignal(signal, remainingMs);
+    attempts += 1;
+    try {
+      const response = await fetchImpl(`${apiBase}/api/v1/streams/search`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: requestBody,
+        signal: request.signal
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const error = new Error(`Xtream API HTTP ${response.status}${payload?.error ? `: ${String(payload.error).slice(0, 140)}` : ''}`);
+        error.statusCode = response.status;
+        error.failedSources = Array.isArray(payload?.failedSources) ? payload.failedSources : [];
+        error.failedSourceDetails = Array.isArray(payload?.failedSourceDetails) ? payload.failedSourceDetails : [];
+        if (attempts === 1) throw error;
+        retryError = String(error.message).slice(0, 180);
+        break;
+      }
+      latestPayload = payload && typeof payload === 'object' ? payload : {};
+      statusCode = response.status;
+      for (const item of Array.isArray(latestPayload.streams) ? latestPayload.streams : []) {
+        const playback = String(item?.playbackPath || '').trim();
+        if (!playback) continue;
+        const url = /^https?:\/\//i.test(playback)
+          ? playback
+          : `${apiBase}${playback.startsWith('/') ? '' : '/'}${playback}`;
+        const sourceName = String(item.sourceName || '').trim();
+        const isGhostVod = String(item.sourceId || '').toLowerCase() === 'ghostvod' || /ghost\s*vod/i.test(sourceName);
+        const provider = String(item.provider || (isGhostVod ? 'GhostVOD' : 'Xtream'));
+        if (!streamsByUrl.has(url)) streamsByUrl.set(url, {
+          url,
+          title: item.name || tmdbResultTitle(result),
+          displayName: item.name || tmdbResultTitle(result),
+          sourceName: sourceName || (isGhostVod ? 'GhostVOD' : 'Xtream hospedado'),
+          provider,
+          ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+          quality: item.quality || '',
+          xtreamQuality: provider === 'Xtream' ? (item.quality || '') : '',
+          type: type === 'series' ? 'series' : 'movie',
+          episode: item.season != null && item.episode != null
+            ? { season: Number(item.season), episode: Number(item.episode) }
+            : undefined
+        });
+      }
+    } catch (error) {
+      if (attempts === 1) throw error;
+      retryError = String(error?.message || error).slice(0, 180);
+      break;
+    } finally {
+      request.close();
     }
-    const streams = (Array.isArray(payload?.streams) ? payload.streams : []).map((item) => {
-      const playback = String(item?.playbackPath || '').trim();
-      if (!playback) return null;
-      const url = /^https?:\/\//i.test(playback) ? playback : `${XTREAM_API_BASE}${playback.startsWith('/') ? '' : '/'}${playback}`;
-      return {
-        url,
-        title: item.name || tmdbResultTitle(result),
-        displayName: item.name || tmdbResultTitle(result),
-        sourceName: item.sourceName || 'Xtream hospedado',
-        provider: 'Xtream',
-        xtreamQuality: item.quality || '',
-        type: type === 'series' ? 'series' : 'movie',
-        episode: item.season != null && item.episode != null ? { season: Number(item.season), episode: Number(item.episode) } : undefined
+
+    if (attempts >= 2 || latestPayload?.indexPending !== true || signal?.aborted) break;
+    const suggestedRetryMs = Number(latestPayload.indexRetryAfterMs);
+    const retryDelayMs = Number.isFinite(suggestedRetryMs) && suggestedRetryMs >= 0
+      ? Math.min(10000, suggestedRetryMs)
+      : 10000;
+    if (deadlineAt - Date.now() <= retryDelayMs + 250) break;
+    await new Promise((resolve) => {
+      let timer;
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        resolve();
       };
-    }).filter(Boolean);
-    return {
-      streams,
-      statusCode: response.status,
-      failedSources: Array.isArray(payload?.failedSources) ? payload.failedSources : [],
-      failedSourceDetails: Array.isArray(payload?.failedSourceDetails) ? payload.failedSourceDetails : [],
-      searchedSourceIds: Array.isArray(payload?.searchedSourceIds) ? payload.searchedSourceIds : [],
-      attemptedSources: Array.isArray(payload?.attemptedSources) ? payload.attemptedSources : [],
-      unattemptedSources: Array.isArray(payload?.unattemptedSources) ? payload.unattemptedSources : [],
-      allPrioritiesFailed: payload?.allPrioritiesFailed === true,
-      partial: Boolean(payload?.partial),
-      elapsedMs: Date.now() - startedAt
-    };
-  } finally { request.close(); }
+      timer = setTimeout(finish, retryDelayMs);
+      signal?.addEventListener('abort', finish, { once: true });
+      if (signal?.aborted) finish();
+    });
+  }
+
+  return {
+    streams: [...streamsByUrl.values()],
+    statusCode,
+    failedSources: Array.isArray(latestPayload?.failedSources) ? latestPayload.failedSources : [],
+    failedSourceDetails: Array.isArray(latestPayload?.failedSourceDetails) ? latestPayload.failedSourceDetails : [],
+    searchedSourceIds: Array.isArray(latestPayload?.searchedSourceIds) ? latestPayload.searchedSourceIds : [],
+    attemptedSources: Array.isArray(latestPayload?.attemptedSources) ? latestPayload.attemptedSources : [],
+    unattemptedSources: Array.isArray(latestPayload?.unattemptedSources) ? latestPayload.unattemptedSources : [],
+    indexPending: latestPayload?.indexPending === true,
+    indexPendingSources: Array.isArray(latestPayload?.indexPendingSources) ? latestPayload.indexPendingSources : [],
+    indexCooldownSourceIds: Array.isArray(latestPayload?.indexCooldownSourceIds) ? latestPayload.indexCooldownSourceIds : [],
+    indexRetryAfterMs: Number(latestPayload?.indexRetryAfterMs) || 0,
+    ghostVodStatus: String(latestPayload?.ghostVodStatus || ''),
+    retryAttempts: Math.max(0, attempts - 1),
+    allPrioritiesFailed: latestPayload?.allPrioritiesFailed === true,
+    partial: Boolean(latestPayload?.partial || retryError),
+    ...(retryError ? { retryError } : {}),
+    elapsedMs: Date.now() - startedAt
+  };
 }
 
 async function findXtreamEntriesForImdb(type, id, result, budgetMs = IMDB_STREAM_TIMEOUT_MS, testOptions = {}) {
@@ -6197,6 +6257,11 @@ async function findXtreamEntriesForImdb(type, id, result, budgetMs = IMDB_STREAM
       elapsedMs: Number(hostedResult?.elapsedMs) || Date.now() - apiStartedAt,
       streams: remote.length,
       partial: Boolean(hostedResult?.partial),
+      indexPending: hostedResult?.indexPending === true,
+      indexPendingSources: Array.isArray(hostedResult?.indexPendingSources) ? hostedResult.indexPendingSources : [],
+      indexRetryAfterMs: Number(hostedResult?.indexRetryAfterMs) || 0,
+      ghostVodStatus: hostedResult?.ghostVodStatus || '',
+      retryAttempts: Number(hostedResult?.retryAttempts) || 0,
       searchedSourceIds: Array.isArray(hostedResult?.searchedSourceIds) ? hostedResult.searchedSourceIds : XTREAM_SEARCH_PRIORITY_IDS,
       failedSources,
       failedSourceDetails,
@@ -6212,7 +6277,19 @@ async function findXtreamEntriesForImdb(type, id, result, budgetMs = IMDB_STREAM
         failedSources,
         partial: Boolean(hostedResult?.partial)
       });
-      return testOptions.returnOutcome ? { streams: remote, outcomes: [], elapsedMs: Number(hostedResult?.elapsedMs) || Date.now() - apiStartedAt } : remote;
+      return testOptions.returnOutcome ? {
+        streams: remote,
+        outcomes: [],
+        elapsedMs: Number(hostedResult?.elapsedMs) || Date.now() - apiStartedAt,
+        summary: {
+          indexPending: hostedResult?.indexPending === true,
+          indexPendingSources: Array.isArray(hostedResult?.indexPendingSources) ? hostedResult.indexPendingSources : [],
+          indexRetryAfterMs: Number(hostedResult?.indexRetryAfterMs) || 0,
+          ghostVodStatus: hostedResult?.ghostVodStatus || '',
+          retryAttempts: Number(hostedResult?.retryAttempts) || 0,
+          partial: Boolean(hostedResult?.partial)
+        }
+      } : remote;
     }
     const sourcesForFallback = selectPriorityXtreamSources(testOptions.sources || XTREAM_SOURCES);
     hostedFallbackReason = hostedFailure
@@ -8813,7 +8890,9 @@ builder.defineStreamHandler(
 
         let providerApiStreams = Array.isArray(providerPriority.streams) ? providerPriority.streams : [];
         let xtreamEntries = Array.isArray(xtreamPriority.streams) ? xtreamPriority.streams : [];
-        const priorityHasMedia = providerApiStreams.length + xtreamEntries.length > 0;
+        const localProviderNeeded = providerApiStreams.length === 0 && providerFallbackTasks.length > 0;
+        const xtreamIndexPending = xtreamPriority.summary?.indexPending === true;
+        const localXtreamNeeded = xtreamEntries.length === 0 && !xtreamIndexPending && xtreamFallbackSources.length > 0;
         const logDeferred = (sources, eventName, reason) => sources.map((source, index) => {
           const outcome = {
             sourceId: String(source.id || source.sourceId || `deferred-${index + 1}`),
@@ -8825,10 +8904,10 @@ builder.defineStreamHandler(
           sourceLog(eventName, { id: requestSourceId, ...outcome, started: false, parallel: true });
           return outcome;
         });
-        const providerDeferred = priorityHasMedia
+        const providerDeferred = providerApiStreams.length > 0
           ? logDeferred(providerFallbackTasks, 'provider-source-result', 'mídia encontrada na faixa paralela; fallback adiado')
           : [];
-        const xtreamDeferred = priorityHasMedia
+        const xtreamDeferred = xtreamEntries.length > 0
           ? logDeferred(xtreamFallbackSources, 'xtream-source-result', 'mídia encontrada na faixa paralela; fallback adiado')
           : [];
         const providerOutcomes = [...(providerPriority.outcomes || []), ...providerDeferred];
@@ -8864,9 +8943,9 @@ builder.defineStreamHandler(
           parallel: true
         });
 
-        if (!priorityHasMedia && result && tmdbResultTitle(result)
+        if ((localProviderNeeded || localXtreamNeeded) && result && tmdbResultTitle(result)
           && localMediaFallbackEnabled(type, result)
-          && (providerFallbackTasks.length || xtreamFallbackSources.length)) {
+          ) {
           const priorityWaitMs = Math.max(0, priorityDeadlineAt - Date.now());
           if (priorityWaitMs > 0) {
             sourceLog('local-fallback-waiting-for-priority-deadline', {
@@ -8876,20 +8955,21 @@ builder.defineStreamHandler(
           }
           const localFallback = await runLocalFallbackWindows({
             id: requestSourceId, type, remainingBudget: providerBudgetRemainingMs,
-            providerTasks: providerFallbackTasks.length, xtreamSources: xtreamFallbackSources.length,
-            providerSearch: providerFallbackTasks.length
+            providerTasks: localProviderNeeded ? providerFallbackTasks.length : 0,
+            xtreamSources: localXtreamNeeded ? xtreamFallbackSources.length : 0,
+            providerSearch: localProviderNeeded
               ? (budgetMs) => _getDirectProviderApiStreams(type, id, result, idMatch, null, budgetMs, {
                 sourceTasks: providerFallbackTasks, bypassCache: true, sourcesAvailable: providerFallbackTasks.length
               })
               : null,
-            xtreamSearch: xtreamFallbackSources.length
+            xtreamSearch: localXtreamNeeded
               ? (budgetMs) => findXtreamEntriesForImdb(type, id, result, budgetMs, {
                 sources: xtreamFallbackSources, sourcesAvailable: xtreamFallbackSources.length
               })
               : null
           });
-          providerApiStreams = localFallback.providerStreams;
-          xtreamEntries = localFallback.xtreamStreams;
+          providerApiStreams = [...providerApiStreams, ...localFallback.providerStreams];
+          xtreamEntries = [...xtreamEntries, ...localFallback.xtreamStreams];
         }
 
         const directStreamsFound = providerApiStreams.length + xtreamEntries.length > 0;
