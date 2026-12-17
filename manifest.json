@@ -202,6 +202,37 @@
     },
     {
       "type": "tv",
+      "id": "iracematv_embedtv",
+      "name": "TV",
+      "extra": [
+        {
+          "name": "search",
+          "isRequired": false
+        },
+        {
+          "name": "genre",
+          "isRequired": false,
+          "options": [
+            "A Fazenda 18",
+            "Abertos",
+            "Canais 24h",
+            "Documentarios",
+            "Esportes",
+            "Filmes e Séries",
+            "Infantil",
+            "Noticias",
+            "Portugal",
+            "Variedades"
+          ]
+        },
+        {
+          "name": "skip",
+          "isRequired": false
+        }
+      ]
+    },
+    {
+      "type": "tv",
       "id": "iracematv_events",
       "name": "IracemaTV • Eventos ao Vivo",
       "extra": [
